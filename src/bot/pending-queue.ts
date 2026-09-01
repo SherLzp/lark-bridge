@@ -3,6 +3,7 @@ import { log } from '../core/logger';
 
 interface PendingEntry {
   messages: NormalizedMessage[];
+  ready: boolean;
   timer?: NodeJS.Timeout;
 }
 
@@ -31,17 +32,21 @@ export class PendingQueue {
     this.onFlush = onFlush;
   }
 
-  push(scope: string, msg: NormalizedMessage): number {
+  push(scope: string, msg: NormalizedMessage, deferFlush = false): number {
     const existing = this.map.get(scope);
     if (existing) {
       if (existing.timer) clearTimeout(existing.timer);
       existing.messages.push(msg);
-      existing.timer = this.blocked.has(scope) ? undefined : this.armTimer(scope);
+      existing.ready ||= !deferFlush;
+      existing.timer =
+        this.blocked.has(scope) || !existing.ready ? undefined : this.armTimer(scope);
       return existing.messages.length;
     }
     this.map.set(scope, {
       messages: [msg],
-      timer: this.blocked.has(scope) ? undefined : this.armTimer(scope),
+      ready: !deferFlush,
+      timer:
+        this.blocked.has(scope) || deferFlush ? undefined : this.armTimer(scope),
     });
     return 1;
   }
@@ -80,7 +85,7 @@ export class PendingQueue {
     this.blocked.delete(scope);
     const entry = this.map.get(scope);
     log.info('queue', 'unblocked', { scope, queued: entry?.messages.length ?? 0 });
-    if (!entry || entry.messages.length === 0) return;
+    if (!entry || entry.messages.length === 0 || !entry.ready) return;
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = this.armTimer(scope);
   }

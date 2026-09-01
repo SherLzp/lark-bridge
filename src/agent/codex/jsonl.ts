@@ -33,6 +33,8 @@ export class CodexJsonlTranslator {
         return [];
       case 'item.started':
         return this.prependPendingText(this.translateItemStarted(raw));
+      case 'item.updated':
+        return [];
       case 'item.completed':
         return this.translateItemCompleted(raw);
       case 'agent_message':
@@ -124,6 +126,9 @@ export class CodexJsonlTranslator {
       const message = stringValue(item.text ?? item.message);
       return message ? this.queueAgentMessage(message) : [];
     }
+    if (item.type === 'file_change') {
+      return this.translateFileChange(item);
+    }
     if (item.type !== 'command_execution') return [];
     const id = stringValue(item.id);
     if (!id) {
@@ -141,6 +146,36 @@ export class CodexJsonlTranslator {
         id,
         output: stringValue(item.output ?? item.aggregated_output ?? item.stdout) ?? '',
         isError: exitCode !== undefined && exitCode !== 0,
+      },
+    ]);
+  }
+
+  private translateFileChange(item: Record<string, unknown>): AgentEvent[] {
+    const id = stringValue(item.id);
+    const changes = arrayValue(item.changes)
+      .map(recordValue)
+      .filter((change): change is Record<string, unknown> => Boolean(change))
+      .map((change) => ({
+        path: stringValue(change.path) ?? '',
+        kind: stringValue(change.kind) ?? 'update',
+      }))
+      .filter((change) => change.path);
+    if (!id || changes.length === 0) {
+      this.drift.anomalies++;
+      return [];
+    }
+    return this.prependPendingText([
+      {
+        type: 'tool_use',
+        id,
+        name: 'FileChange',
+        input: { changes },
+      },
+      {
+        type: 'tool_result',
+        id,
+        output: changes.map((change) => `${change.kind} ${change.path}`).join('\n'),
+        isError: item.status === 'failed',
       },
     ]);
   }
@@ -221,6 +256,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function recordValue(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined;
+}
+
+function arrayValue(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
 }
 
 function stringValue(value: unknown): string | undefined {

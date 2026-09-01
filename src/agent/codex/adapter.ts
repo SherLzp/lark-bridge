@@ -159,6 +159,7 @@ export class CodexAdapter implements AgentAdapter {
 
     return {
       runId: opts.runId,
+      followUpMode: 'interrupt',
       events: createEventStream(child, stderrChunks, () => runtimeError, () => stopReason),
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;

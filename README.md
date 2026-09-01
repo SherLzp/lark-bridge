@@ -12,9 +12,9 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 - **Streaming card**: text replies and tool calls update on one Lark card in real time.
 - **COT process messages**: optionally send a process message with agent progress text and tool calls, then send the final answer separately.
 - **Session continuity**: each chat, topic, or document comment thread keeps its own session.
-- **Queueing and batching**: messages sent in quick succession are handled together; messages sent during a run are queued for the next turn, while commands like `/new`, `/cd`, `/ws use`, and `/stop` can interrupt the current task.
+- **Follow-ups and batching**: messages sent in quick succession are handled together. A new instruction is steered into an active Codex app-server turn; if that turn cannot be steered, the bridge interrupts it and resumes the same thread with the follow-up. Claude keeps the existing next-turn queue. Commands such as `/new`, `/cd`, `/ws use`, and `/stop` still interrupt directly.
 - **Multiple workspaces**: use `/cd` to switch the current project, and `/ws` to save and reuse common project directories.
-- **Images and files**: send them to the bot directly, and the bridge downloads them locally for the agent.
+- **Images and files**: attachment-only messages stay silent and wait for the next instruction; the bridge then downloads the batch locally for the agent.
 - **Interactive cards**: `/help`, `/ws list`, and `/status` return cards with clickable buttons.
 
 ## Prerequisites

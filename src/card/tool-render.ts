@@ -58,6 +58,8 @@ function summarizeInput(name: string, input: unknown): string {
     case 'Write':
     case 'NotebookEdit':
       return shortenPath(pick('file_path'));
+    case 'FileChange':
+      return summarizeFileChanges(rec.changes);
     case 'Grep': {
       const pat = pick('pattern', 40);
       const path = pick('path', 30);
@@ -95,6 +97,10 @@ function renderInput(tool: ToolEntry): string {
       const fp = str('file_path');
       return fp ? `**File** \`${fp}\`` : '';
     }
+    case 'FileChange': {
+      const files = fileChanges(rec.changes);
+      return files.length > 0 ? `**Files**\n${files.map((file) => `- \`${file}\``).join('\n')}` : '';
+    }
     case 'Grep': {
       const lines: string[] = [];
       if (str('pattern')) lines.push(`**Pattern** \`${str('pattern')}\``);
@@ -108,6 +114,22 @@ function renderInput(tool: ToolEntry): string {
     default:
       return '';
   }
+}
+
+function summarizeFileChanges(value: unknown): string {
+  const files = fileChanges(value);
+  if (files.length === 0) return '';
+  const summary = files.slice(0, 3).map(shortenPath).join(', ');
+  return files.length > 3 ? `${summary} +${files.length - 3}` : summary;
+}
+
+function fileChanges(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((change) => {
+    if (!change || typeof change !== 'object') return [];
+    const path = (change as Record<string, unknown>).path;
+    return typeof path === 'string' && path ? [path] : [];
+  });
 }
 
 function renderBashOutput(out: string): string {

@@ -143,6 +143,43 @@ describe('Codex JSONL translator', () => {
     ]);
   });
 
+  it('surfaces completed file changes as a tool with exact paths', () => {
+    const t = new CodexJsonlTranslator();
+
+    expect(
+      t.translate({
+        type: 'item.completed',
+        item: {
+          id: 'patch-1',
+          type: 'file_change',
+          changes: [
+            { path: 'src/a.ts', kind: 'update' },
+            { path: 'src/b.ts', kind: 'add' },
+          ],
+          status: 'completed',
+        },
+      }),
+    ).toEqual([
+      {
+        type: 'tool_use',
+        id: 'patch-1',
+        name: 'FileChange',
+        input: {
+          changes: [
+            { path: 'src/a.ts', kind: 'update' },
+            { path: 'src/b.ts', kind: 'add' },
+          ],
+        },
+      },
+      {
+        type: 'tool_result',
+        id: 'patch-1',
+        output: 'update src/a.ts\nadd src/b.ts',
+        isError: false,
+      },
+    ]);
+  });
+
   it('treats missing command exit codes as successful command results', () => {
     const t = new CodexJsonlTranslator();
 

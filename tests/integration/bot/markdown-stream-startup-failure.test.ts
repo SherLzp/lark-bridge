@@ -82,6 +82,31 @@ afterEach(async () => {
 });
 
 describe('markdown stream startup failures', () => {
+  it('steers a text follow-up into the active Codex run instead of queueing another run', async () => {
+    const steered: string[] = [];
+    const h = await createHarness({
+      events: [{ type: 'system', threadId: 'thread-1' }],
+      followUpMode: 'interrupt',
+      holdOpen: true,
+      steer: async (prompt) => {
+        steered.push(prompt);
+        return true;
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    await h.channel.handlers.message?.(message('om_follow_up', 'new direction'));
+    await waitFor(() => steered.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(steered[0]).toContain('new direction');
+    expect(h.agent.runs[0]?.stopped).toBe(false);
+  });
+
   it('does not leave the IM queue blocked when the agent exits before stream producer starts', async () => {
     const h = await createHarness();
     await startTestBridge(h);
@@ -438,6 +463,9 @@ async function createHarness(options: {
   messageReply?: 'card' | 'markdown' | 'text';
   /** Codex holds its answer back for a dedicated final reply; Claude streams it. */
   agentKind?: 'claude' | 'codex';
+  followUpMode?: 'queue' | 'interrupt';
+  steer?: (prompt: string) => Promise<boolean>;
+  holdOpen?: boolean;
 } = {}): Promise<{
   tmp: TmpProfile;
   channel: FakeLarkChannel;
@@ -488,6 +516,9 @@ async function createHarness(options: {
       ],
       [{ type: 'done', terminationReason: 'normal' }],
     ],
+    followUpMode: options.followUpMode,
+    steer: options.steer,
+    holdOpen: options.holdOpen,
   });
   const channel = createFakeLarkChannel(options);
   sdkMock.channel = channel;

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { CodexAppServerAdapter } from '../../../src/agent/codex/app-server.js';
 import {
   assertReconnectAgentKindUnchanged,
   createRuntimeAgent,
@@ -58,6 +59,19 @@ describe('start runtime agent factory', () => {
 
     expect(agent.id).toBe('codex');
     expect(agent.displayName).toBe('Codex CLI');
+  });
+
+  it('uses the steerable app-server transport when repository rules are enabled', () => {
+    const agent = createRuntimeAgent(
+      createDefaultProfileConfig({
+        agentKind: 'codex',
+        accounts: appAccount(),
+        codex: { binaryPath: '/usr/local/bin/codex', ignoreRules: false },
+      }),
+      { profileDir: '/tmp/lark-channel-bridge/profiles/codex-e2e' },
+    );
+
+    expect(agent).toBeInstanceOf(CodexAppServerAdapter);
   });
 
   it('seeds a default Codex binary when bootstrapping a new Codex profile', () => {

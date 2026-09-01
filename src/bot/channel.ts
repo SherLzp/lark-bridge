@@ -783,8 +783,32 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
-  const size = pending.push(scope, emsg);
-  log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
+  const instruction = stripAttachmentRefs(
+    emsg.content,
+    emsg.resources.map((resource) => resource.fileKey),
+  ).trim();
+  const attachmentOnly = emsg.resources.length > 0 && instruction === '';
+  if (
+    instruction &&
+    emsg.resources.length === 0 &&
+    !replyQuoteTargetForMessage(emsg, chatMode) &&
+    await activeRuns.steerFollowUp(
+      scope,
+      buildPrompt([emsg], [], [], [], channel.botIdentity),
+    )
+  ) {
+    log.info('intake', 'follow-up-steered', { scope, msgId: emsg.messageId });
+    return;
+  }
+  if (instruction && activeRuns.interruptForFollowUp(scope)) {
+    log.info('intake', 'follow-up-interrupt', { scope, msgId: emsg.messageId });
+  }
+  const size = pending.push(scope, emsg, attachmentOnly);
+  log.info('intake', attachmentOnly ? 'attachment-held' : 'queued', {
+    scope,
+    queueSize: size,
+    debounceMs: DEBOUNCE_MS,
+  });
 }
 
 interface RunBatchDeps {

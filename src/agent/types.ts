@@ -51,6 +51,8 @@ export interface AgentRunOptions {
 export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
+  readonly followUpMode?: 'queue' | 'interrupt';
+  steer?(prompt: string): Promise<boolean>;
   stop(): Promise<void>;
   /**
    * Wait up to `timeoutMs` for the agent process to exit on its own.

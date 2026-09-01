@@ -57,11 +57,24 @@ describe('COT event mapping', () => {
     await consumeCotEvents(iterate([
       { type: 'tool_use', id: 'tool-1', name: 'command_execution', input: { command: 'pwd' } },
       { type: 'tool_result', id: 'tool-1', output: 'workspace', isError: false },
+      {
+        type: 'tool_use',
+        id: 'tool-2',
+        name: 'FileChange',
+        input: { changes: [{ path: 'src/a.ts', kind: 'update' }] },
+      },
+      { type: 'tool_result', id: 'tool-2', output: 'update src/a.ts', isError: false },
       { type: 'done', terminationReason: 'normal' },
     ]), publisher, { detail: 'detailed' });
 
     expect(client.events.map((event) => event.event_type)).toContain('TOOL_CALL_ARGS');
-    const result = client.events.find((event) => event.event_type === 'TOOL_CALL_RESULT');
+    const args = client.events.filter((event) => event.event_type === 'TOOL_CALL_ARGS');
+    expect(args.map((event) => event.content).join('\n')).toContain('src/a.ts');
+    const result = client.events.find(
+      (event) =>
+        event.event_type === 'TOOL_CALL_RESULT' &&
+        JSON.parse(event.content).toolCallId === 'tool-1',
+    );
     expect(JSON.parse(result?.content ?? '{}').content).toBe('workspace');
   });
 

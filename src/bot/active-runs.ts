@@ -86,6 +86,21 @@ export class ActiveRuns {
     return true;
   }
 
+  interruptForFollowUp(chatId: string): boolean {
+    if (this.handles.get(chatId)?.run.followUpMode !== 'interrupt') return false;
+    return this.interrupt(chatId);
+  }
+
+  async steerFollowUp(chatId: string, prompt: string): Promise<boolean> {
+    const run = this.handles.get(chatId)?.run;
+    if (!run?.steer) return false;
+    try {
+      return await run.steer(prompt);
+    } catch {
+      return false;
+    }
+  }
+
   async stopAll(): Promise<void> {
     const all = [...this.handles.values()];
     this.handles.clear();

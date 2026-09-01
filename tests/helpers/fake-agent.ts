@@ -17,17 +17,23 @@ class FakeRun implements FakeAgentRun {
   readonly opts: AgentRunOptions;
   readonly events: AsyncIterable<AgentEvent>;
   readonly waitForExitResult: boolean;
+  readonly followUpMode?: 'queue' | 'interrupt';
   #stopped = false;
   #waitForExitCalls = 0;
+  #releaseHold: (() => void) | undefined;
 
   constructor(
     opts: AgentRunOptions,
     events: readonly AgentEvent[],
     waitForExitResult: boolean,
+    followUpMode?: 'queue' | 'interrupt',
+    private readonly steerHandler?: (prompt: string) => Promise<boolean>,
+    private readonly holdOpen = false,
   ) {
     this.runId = opts.runId;
     this.opts = opts;
     this.waitForExitResult = waitForExitResult;
+    this.followUpMode = followUpMode;
     this.events = this.iterate(events);
   }
 
@@ -41,6 +47,11 @@ class FakeRun implements FakeAgentRun {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#releaseHold?.();
+  }
+
+  async steer(prompt: string): Promise<boolean> {
+    return this.steerHandler ? this.steerHandler(prompt) : false;
   }
 
   async waitForExit(): Promise<boolean> {
@@ -52,6 +63,11 @@ class FakeRun implements FakeAgentRun {
     for (const event of events) {
       if (this.#stopped) return;
       yield event;
+    }
+    if (this.holdOpen && !this.#stopped) {
+      await new Promise<void>((resolve) => {
+        this.#releaseHold = resolve;
+      });
     }
   }
 }
@@ -69,6 +85,9 @@ export class FakeAgentAdapter implements AgentAdapter {
   #available: boolean;
   #eventRuns: AgentEvent[][];
   #waitForExitResults: boolean[];
+  #followUpMode: 'queue' | 'interrupt' | undefined;
+  #steer: ((prompt: string) => Promise<boolean>) | undefined;
+  #holdOpen: boolean;
 
   constructor(options: {
     id?: string;
@@ -76,12 +95,18 @@ export class FakeAgentAdapter implements AgentAdapter {
     available?: boolean;
     events?: FakeAgentEvents;
     waitForExit?: boolean | readonly boolean[];
+    followUpMode?: 'queue' | 'interrupt';
+    steer?: (prompt: string) => Promise<boolean>;
+    holdOpen?: boolean;
   } = {}) {
     this.id = options.id ?? 'fake-agent';
     this.displayName = options.displayName ?? 'Fake Agent';
     this.#available = options.available ?? true;
     this.#eventRuns = normalizeEventRuns(options.events ?? []);
     this.#waitForExitResults = normalizeWaitForExitResults(options.waitForExit);
+    this.#followUpMode = options.followUpMode;
+    this.#steer = options.steer;
+    this.#holdOpen = options.holdOpen === true;
   }
 
   async isAvailable(): Promise<boolean> {
@@ -96,7 +121,14 @@ export class FakeAgentAdapter implements AgentAdapter {
     this.runOptions.push(opts);
     const events = this.#eventRuns.shift() ?? [];
     const waitForExitResult = this.#waitForExitResults.shift() ?? true;
-    const run = new FakeRun(opts, events, waitForExitResult);
+    const run = new FakeRun(
+      opts,
+      events,
+      waitForExitResult,
+      this.#followUpMode,
+      this.#steer,
+      this.#holdOpen,
+    );
     this.runs.push(run);
     return run;
   }

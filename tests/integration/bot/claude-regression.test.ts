@@ -53,6 +53,26 @@ describe('Claude IM regression boundaries', () => {
     ]);
   });
 
+  it('holds attachment-only messages until an instruction arrives', () => {
+    vi.useFakeTimers();
+    const flushed: Array<{ scope: string; batch: NormalizedMessage[] }> = [];
+    const queue = new PendingQueue(600, (scope, batch) => flushed.push({ scope, batch }));
+
+    expect(queue.push('chat-1', msg('file', '<file key="file-1"/>'), true)).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    expect(flushed).toEqual([]);
+
+    expect(queue.push('chat-1', msg('instruction', 'summarize it'))).toBe(2);
+    vi.advanceTimersByTime(600);
+
+    expect(flushed).toEqual([
+      {
+        scope: 'chat-1',
+        batch: [msg('file', '<file key="file-1"/>'), msg('instruction', 'summarize it')],
+      },
+    ]);
+  });
+
   it('documents the private intake policy that drops @all and undirected group chatter', async () => {
     const source = await readFile(join(process.cwd(), 'src/bot/channel.ts'), 'utf8');
 
