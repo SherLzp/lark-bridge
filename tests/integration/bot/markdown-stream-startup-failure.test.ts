@@ -76,6 +76,7 @@ const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
@@ -145,6 +146,38 @@ describe('markdown stream startup failures', () => {
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
   });
 
+  it('keeps the Typing reaction enabled while detailed COT is active', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = url.includes('tenant_access_token')
+          ? { code: 0, tenant_access_token: 'test-token', expire: 7200 }
+          : init?.method === 'POST' && url.includes('/message_cot?')
+            ? { code: 0, data: { cot_id: 'cot-1', message_id: 'om-cot-1' } }
+            : { code: 0, data: {} };
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    const h = await createHarness({
+      cotMessages: 'detailed',
+      events: [
+        { type: 'final_text', content: 'done' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_cot_typing', 'run'));
+    await waitFor(
+      () => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0,
+    );
+
+    expect(h.channel.rawClient.im.v1.messageReaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({ path: { message_id: 'om_cot_typing' } }),
+    );
+  });
+
   it('logs stream failures that arrive after terminal grace expires', async () => {
     const streamFailure = deferred<void>();
     let streamProducerStarted = false;
@@ -198,7 +231,7 @@ describe('markdown stream startup failures', () => {
     );
   }, 10_000);
 
-  it('sends one dedicated non-streaming final reply after progress completes', async () => {
+  it('sends the final reply followed by a distinct Over marker', async () => {
     const visibleProgress: string[] = [];
     const h = await createHarness({
       events: [
@@ -220,12 +253,14 @@ describe('markdown stream startup failures', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_final', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.sent.length === 2);
 
     expect(visibleProgress.some((markdown) => markdown.includes('progress update'))).toBe(true);
-    expect(h.channel.sent).toHaveLength(1);
-    expect(lastMarkdown(h.channel)).toContain('FINAL_SENTINEL');
+    expect(h.channel.sent).toHaveLength(2);
+    expect(markdownAt(h.channel, 0)).toContain('FINAL_SENTINEL');
+    expect(markdownAt(h.channel, 1)).toBe('🏁 Over');
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_final' });
+    expect(h.channel.sent[1]?.options).toMatchObject({ replyTo: 'om_final' });
   });
 
   it('opens no progress stream for a final-only round', async () => {
@@ -246,13 +281,14 @@ describe('markdown stream startup failures', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_final_only', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.sent.length === 2);
     // give a stray stream / recall a chance to fire before asserting
     await new Promise((resolve) => setTimeout(resolve, 80));
 
     expect(streamCalls).toHaveLength(0);
-    expect(h.channel.sent).toHaveLength(1);
-    expect(lastMarkdown(h.channel)).toContain('FINAL_ONLY_SENTINEL');
+    expect(h.channel.sent).toHaveLength(2);
+    expect(markdownAt(h.channel, 0)).toContain('FINAL_ONLY_SENTINEL');
+    expect(markdownAt(h.channel, 1)).toBe('🏁 Over');
   });
 
   it('does not repeat streamed text as the final reply when Codex held nothing back', async () => {
@@ -370,9 +406,10 @@ describe('markdown stream startup failures', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_stream_fail', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.sent.length === 2);
 
-    expect(lastMarkdown(h.channel)).toContain('FINAL_AFTER_STREAM_FAILURE');
+    expect(markdownAt(h.channel, 0)).toContain('FINAL_AFTER_STREAM_FAILURE');
+    expect(markdownAt(h.channel, 1)).toBe('🏁 Over');
     expect(
       fail.mock.calls.some(
         (call) =>
@@ -437,7 +474,7 @@ describe('markdown stream startup failures', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_card_final', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.sent.length === 2);
 
     // Intermediate agent messages stream as progress; the final answer never
     // leaks into the progress card (it is held back for the dedicated reply).
@@ -446,11 +483,12 @@ describe('markdown stream startup failures', () => {
     expect(progressJson).not.toContain('FINAL_SENTINEL');
 
     // The terminal answer arrives as exactly one non-streaming card send.
-    expect(h.channel.sent).toHaveLength(1);
+    expect(h.channel.sent).toHaveLength(2);
     const finalJson = JSON.stringify(h.channel.sent[0]?.content);
     expect(finalJson).toContain('FINAL_SENTINEL');
     expect(finalJson).not.toContain('progress update');
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_card_final' });
+    expect(markdownAt(h.channel, 1)).toBe('🏁 Over');
   });
 });
 
@@ -461,6 +499,7 @@ async function createHarness(options: {
   /** One run's events, or one array per run. */
   events?: FakeAgentEvents;
   messageReply?: 'card' | 'markdown' | 'text';
+  cotMessages?: 'off' | 'brief' | 'detailed';
   /** Codex holds its answer back for a dedicated final reply; Claude streams it. */
   agentKind?: 'claude' | 'codex';
   followUpMode?: 'queue' | 'interrupt';
@@ -492,7 +531,16 @@ async function createHarness(options: {
     codex: {
       binaryPath: '/usr/local/bin/codex',
     },
-    ...(options.messageReply ? { preferences: { messageReply: options.messageReply } } : {}),
+    ...(
+      options.messageReply || options.cotMessages
+        ? {
+            preferences: {
+              ...(options.messageReply ? { messageReply: options.messageReply } : {}),
+              ...(options.cotMessages ? { cotMessages: options.cotMessages } : {}),
+            },
+          }
+        : {}
+    ),
   });
   const profileConfig = {
     ...baseProfileConfig,
@@ -668,7 +716,11 @@ function message(messageId: string, content: string): NormalizedMessage {
 }
 
 function lastMarkdown(channel: FakeLarkChannel): string {
-  const content = channel.sent.at(-1)?.content as { markdown?: string } | undefined;
+  return markdownAt(channel, channel.sent.length - 1);
+}
+
+function markdownAt(channel: FakeLarkChannel, index: number): string {
+  const content = channel.sent[index]?.content as { markdown?: string } | undefined;
   expect(content?.markdown).toBeTypeOf('string');
   return content?.markdown ?? '';
 }

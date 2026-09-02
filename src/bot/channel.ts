@@ -587,6 +587,7 @@ async function sendNonAllowedGroupHint(
  * replied "转发内容是空的，请重新转发一次".
  */
 const FORWARD_FETCH_FAILED_CONTENT = '<forwarded_messages status="fetch_failed"/>';
+const COMPLETION_MARKER = '🏁 Over';
 
 /** True when a message is a merge_forward the SDK failed to fetch (see above). */
 function isForwardFetchFailed(msg: NormalizedMessage): boolean {
@@ -1090,12 +1091,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     : {};
 
-  // For non-card modes Claude's output doesn't surface visually until either
-  // a first streamed token (markdown mode) or the whole run ends (text mode).
-  // Add a "Typing" reaction to the triggering message as an instant ack, but
-  // never let that outbound API call block agent event draining.
-  const reactionPromise =
-    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
+  // Typing stays visible for every reply mode, including COT/card: it is the
+  // immediate acknowledgement on the exact triggering message, while process
+  // cards may not appear until the first agent event or provider round trip.
+  const reactionPromise = addWorkingReaction(channel, lastMsg.messageId);
 
   try {
     if (cotEnabled) {
@@ -1510,6 +1509,20 @@ async function sendFinalReply(input: {
     );
     requireMessageReceipt(result, 'text');
     log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+  }
+
+  if (input.state.terminal === 'done' && !body.trimEnd().endsWith(COMPLETION_MARKER)) {
+    const result = await input.channel.send(
+      input.chatId,
+      { markdown: COMPLETION_MARKER },
+      input.sendOpts,
+    );
+    requireMessageReceipt(result, 'completion marker');
+    log.info(
+      'outbound',
+      'sent',
+      outboundLogFields(input, 'completion-marker', COMPLETION_MARKER, result),
+    );
   }
 }
 

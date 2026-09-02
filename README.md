@@ -11,6 +11,7 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 - Forwards Feishu / Lark messages to local Claude Code or Codex CLI. Send a DM directly, or `@bot` in a group.
 - **Streaming card**: text replies and tool calls update on one Lark card in real time.
 - **COT process messages**: optionally send a process message with agent progress text and tool calls, then send the final answer separately.
+- **Turn presence**: every accepted run keeps a `Typing` reaction on its trigger; completed Codex turns send a distinct `🏁 Over` marker after the confirmed final reply.
 - **Session continuity**: each chat, topic, or document comment thread keeps its own session.
 - **Follow-ups and batching**: messages sent in quick succession are handled together. A new instruction is steered into an active Codex app-server turn; if that turn cannot be steered, the bridge interrupts it and resumes the same thread with the follow-up. Claude keeps the existing next-turn queue. Commands such as `/new`, `/cd`, `/ws use`, and `/stop` still interrupt directly.
 - **Multiple workspaces**: use `/cd` to switch the current project, and `/ws` to save and reuse common project directories.
