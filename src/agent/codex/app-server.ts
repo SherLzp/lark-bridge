@@ -200,10 +200,13 @@ class CodexAppServerRun implements AgentRun {
     if (this.child.exitCode !== null || this.child.signalCode !== null) {
       return Promise.resolve(true);
     }
-    return Promise.race([
-      this.exitPromise.then(() => true),
-      new Promise<false>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-    ]);
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      void this.exitPromise.then(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
   }
 
   private processEnv(): NodeJS.ProcessEnv {

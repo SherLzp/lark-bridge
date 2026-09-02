@@ -14,7 +14,7 @@ import {
   type BridgePromptQuotedMessage,
   type BridgePromptTopicMessage,
 } from '../agent/prompt';
-import type { AgentAdapter, AgentEvent } from '../agent/types';
+import type { AgentAdapter, AgentEvent, AgentRun } from '../agent/types';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
@@ -78,6 +78,7 @@ import {
 const DEBOUNCE_MS = 600;
 const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
+const STEER_REACTION_MAX_WAIT_MS = 24 * 60 * 60 * 1000;
 
 const BRIDGE_AGENT_INSTRUCTIONS = [
   '你在 bridge 进程中运行，普通 lark-cli 会继承 LARK_CHANNEL=1 并进入 bridge-bound 模式。',
@@ -789,6 +790,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     emsg.resources.map((resource) => resource.fileKey),
   ).trim();
   const attachmentOnly = emsg.resources.length > 0 && instruction === '';
+  const activeRun = activeRuns.get(scope)?.run;
   if (
     instruction &&
     emsg.resources.length === 0 &&
@@ -799,6 +801,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     )
   ) {
     log.info('intake', 'follow-up-steered', { scope, msgId: emsg.messageId });
+    scheduleSteerReactionCleanup(
+      channel,
+      emsg.messageId,
+      addWorkingReaction(channel, emsg.messageId),
+      activeRun,
+    );
     return;
   }
   if (instruction && activeRuns.interruptForFollowUp(scope)) {
@@ -1831,6 +1839,22 @@ function scheduleWorkingReactionCleanup(
     if (!settled.ok || !settled.reactionId) return;
     await removeReaction(channel, messageId, settled.reactionId);
   })();
+}
+
+function scheduleSteerReactionCleanup(
+  channel: LarkChannel,
+  messageId: string,
+  reactionPromise: Promise<string | undefined>,
+  run: AgentRun | undefined,
+): void {
+  if (!run) {
+    scheduleWorkingReactionCleanup(channel, messageId, reactionPromise);
+    return;
+  }
+  void run
+    .waitForExit(STEER_REACTION_MAX_WAIT_MS)
+    .catch(() => false)
+    .then(() => scheduleWorkingReactionCleanup(channel, messageId, reactionPromise));
 }
 
 function delay(ms: number): Promise<void> {

@@ -106,6 +106,14 @@ describe('markdown stream startup failures', () => {
     expect(h.agent.runOptions).toHaveLength(1);
     expect(steered[0]).toContain('new direction');
     expect(h.agent.runs[0]?.stopped).toBe(false);
+    expect(h.channel.rawClient.im.v1.messageReaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({ path: { message_id: 'om_follow_up' } }),
+    );
+    await waitFor(() =>
+      h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.some(
+        ([request]) => request.path.message_id === 'om_follow_up',
+      ),
+    );
   });
 
   it('does not leave the IM queue blocked when the agent exits before stream producer starts', async () => {
