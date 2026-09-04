@@ -269,7 +269,7 @@ export function finalAnswerOnlyState(state: RunState): RunState {
 export async function consumeCotEvents(
   events: AsyncIterable<AgentEvent>,
   publisher: CotPublisher,
-  opts: { detail: CotMessagesMode },
+  opts: { detail: CotMessagesMode; showTools?: boolean },
 ): Promise<void> {
   let reasoningOpen = false;
   let textStepOpen = false;
@@ -302,6 +302,7 @@ export async function consumeCotEvents(
       if (evt.type === 'tool_use') {
         closeReasoningIfNeeded();
         closeTextIfNeeded();
+        if (opts.showTools === false) continue;
         const toolCallId = evt.id;
         const detailed = opts.detail === 'detailed';
         const showSummary = opts.detail === 'brief' || detailed;
@@ -323,6 +324,7 @@ export async function consumeCotEvents(
         continue;
       }
       if (evt.type === 'tool_result') {
+        if (opts.showTools === false) continue;
         const detailed = opts.detail === 'detailed';
         const brief = toolBrief.get(evt.id);
         publisher.enqueue('TOOL_CALL_RESULT', {

@@ -19,6 +19,7 @@ describe('CodexAppServerAdapter', () => {
       binary: fake.path,
       profileStateDir: fake.dir,
       sandbox: 'danger-full-access',
+      reasoningSummary: 'detailed',
     }).run({
       runId: 'run-1',
       prompt: 'initial request',
@@ -47,6 +48,10 @@ describe('CodexAppServerAdapter', () => {
       input: { changes: [{ path: 'src/a.ts', kind: 'update' }] },
     });
     expect(events).toContainEqual({ type: 'text', delta: 'working on the steer' });
+    expect(events).toContainEqual({
+      type: 'thinking',
+      delta: 'I will verify the current behavior before changing it.',
+    });
     expect(events).toContainEqual({ type: 'final_text', content: 'done' });
     expect(events.at(-1)).toEqual({
       type: 'done',
@@ -65,6 +70,9 @@ describe('CodexAppServerAdapter', () => {
     const initialInput = record.requests.find(
       (request) => request.method === 'turn/start',
     )?.params?.input as Array<{ type: string; text?: string }>;
+    expect(
+      record.requests.find((request) => request.method === 'turn/start')?.params?.summary,
+    ).toBe('detailed');
     expect(initialInput[0]?.text).toContain('# lark-channel-bridge 运行约定');
     expect(initialInput[0]?.text).toContain('initial request');
     expect(
@@ -109,6 +117,7 @@ rl.on('line', (line) => {
     send({ id: message.id, result: { turn: { id: 'turn-1' } } });
   } else if (message.method === 'turn/steer') {
     send({ id: message.id, result: { turnId: 'turn-1' } });
+    send({ method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', summaryIndex: 0, delta: 'I will verify the current behavior before changing it.' } });
     send({ method: 'item/started', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', status: 'inProgress' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', aggregatedOutput: '/repo\\n', exitCode: 0, status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'patch-1', type: 'fileChange', changes: [{ path: 'src/a.ts', kind: 'update' }], status: 'completed' } } });

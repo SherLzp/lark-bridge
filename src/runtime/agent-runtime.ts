@@ -5,6 +5,7 @@ import { AgentPreflightError, type AgentAvailability } from '../agent/preflight'
 import type { AgentAdapter } from '../agent/types';
 import type { AppPaths } from '../config/app-paths';
 import type { AgentKind, ProfileConfig } from '../config/profile-schema';
+import { getCotMessages } from '../config/schema';
 import type { AcquiredRuntimeLock } from './locks';
 
 /**
@@ -43,6 +44,7 @@ export function createRuntimeAgent(
       codex.ignoreUserConfig === true || codex.ignoreRules !== false
         ? CodexAdapter
         : CodexAppServerAdapter;
+    const cotMessages = getCotMessages(profileConfig);
     return new Adapter({
       binary: codex.binaryPath,
       profileStateDir: appPaths.profileDir,
@@ -53,7 +55,14 @@ export function createRuntimeAgent(
             ignoreUserConfig: codex.ignoreUserConfig === true,
             ignoreRules: codex.ignoreRules !== false,
           }
-        : {}),
+        : {
+            reasoningSummary:
+              cotMessages === 'detailed'
+                ? 'detailed'
+                : cotMessages === 'brief'
+                  ? 'concise'
+                  : 'none',
+          }),
       sandbox: profileConfig.sandbox.defaultMode,
       larkChannel,
     });

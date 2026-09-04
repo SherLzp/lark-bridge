@@ -78,6 +78,36 @@ describe('COT event mapping', () => {
     expect(JSON.parse(result?.content ?? '{}').content).toBe('workspace');
   });
 
+  it('can show reasoning summaries without exposing tool commands', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-reasoning-only',
+      scope: 'oc_chat',
+      inputPreview: 'review the issue',
+    });
+    await publisher.start();
+
+    await consumeCotEvents(iterate([
+      { type: 'thinking', delta: '先确认现象，再定位最早出错的边界。' },
+      { type: 'tool_use', id: 'tool-1', name: 'command_execution', input: { command: 'secret command' } },
+      { type: 'tool_result', id: 'tool-1', output: 'raw output', isError: false },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed', showTools: false });
+
+    expect(client.events.map((event) => event.event_type)).toContain(
+      'REASONING_MESSAGE_CONTENT',
+    );
+    expect(client.events.map((event) => event.event_type)).not.toContain(
+      'TOOL_CALL_START',
+    );
+    expect(client.events.map((event) => event.content).join('\n')).not.toContain(
+      'secret command',
+    );
+  });
+
   it('keeps detailed event content within the COT API byte limit', async () => {
     const client = new FakeCotClient();
     client.maxContentBytes = 900;

@@ -1122,6 +1122,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       if (!cotPublisher.disabled) {
         const cotDone = consumeCotEvents(execution.subscribe(), cotPublisher, {
           detail: cotMessages,
+          showTools: getShowToolCalls(controls.cfg),
         });
         const finalState = await processAgentStream(
           handle,

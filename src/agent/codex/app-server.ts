@@ -25,6 +25,7 @@ export interface CodexAppServerAdapterOptions {
   sandbox?: SandboxMode;
   stopGraceMs?: number;
   larkChannel?: LarkChannelEnvContext;
+  reasoningSummary?: 'none' | 'concise' | 'detailed';
 }
 
 type CodexChild = SpawnedProcessByStdio<Writable, Readable, Readable>;
@@ -251,6 +252,9 @@ class CodexAppServerRun implements AgentRun {
         approvalPolicy: 'never',
         cwd: this.options.cwd,
         ...(this.options.model ? { model: this.options.model } : {}),
+        ...(this.adapter.reasoningSummary
+          ? { summary: this.adapter.reasoningSummary }
+          : {}),
       }),
     )?.turn;
     this.turnId = requiredString(turn, 'turn.id', 'id');
@@ -308,6 +312,11 @@ class CodexAppServerRun implements AgentRun {
           }),
         );
       }
+      return;
+    }
+    if (method === 'item/reasoning/summaryTextDelta') {
+      const delta = stringValue(params.delta);
+      if (delta) this.publish([{ type: 'thinking', delta }]);
       return;
     }
     if (method === 'turn/completed') {
