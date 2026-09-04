@@ -78,6 +78,47 @@ describe('COT event mapping', () => {
     expect(JSON.parse(result?.content ?? '{}').content).toBe('workspace');
   });
 
+  it('keeps detailed event content within the COT API byte limit', async () => {
+    const client = new FakeCotClient();
+    client.maxContentBytes = 900;
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-bounded',
+      scope: 'oc_chat',
+      inputPreview: '用'.repeat(1_000),
+    });
+    await publisher.start();
+
+    await consumeCotEvents(iterate([
+      {
+        type: 'tool_use',
+        id: 'tool-1',
+        name: 'command_execution',
+        input: { command: `echo ${'测'.repeat(1_000)}` },
+      },
+      { type: 'tool_result', id: 'tool-1', output: '答'.repeat(1_000), isError: false },
+      { type: 'text', delta: '进'.repeat(1_000) },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed' });
+
+    expect(publisher.disabled).toBe(false);
+    expect(client.completed).toEqual(['done']);
+    expect(client.events.map((event) => event.event_type)).toEqual(expect.arrayContaining([
+      'RUN_STARTED',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_RESULT',
+      'TEXT_MESSAGE_CONTENT',
+    ]));
+    expect(client.events.every((event) => Buffer.byteLength(event.content, 'utf8') <= 900))
+      .toBe(true);
+    expect(client.events.every((event) => {
+      JSON.parse(event.content);
+      return true;
+    })).toBe(true);
+  });
+
   it('derives final answer state from text blocks only', () => {
     const state: RunState = {
       blocks: [
@@ -207,6 +248,7 @@ class FakeCotClient {
   failUpdate: Error | undefined;
   failCreate: Error | undefined;
   createResult: Record<string, unknown> | undefined;
+  maxContentBytes: number | undefined;
 
   async create(chatId: string, originMessageId?: string): Promise<Record<string, unknown>> {
     this.createCalls.push({ chatId, originMessageId });
@@ -216,6 +258,12 @@ class FakeCotClient {
 
   async update(_ref: unknown, events: readonly { event_type: string; content: string; timestamp: number }[]): Promise<void> {
     if (this.failUpdate) throw this.failUpdate;
+    if (
+      this.maxContentBytes &&
+      events.some((event) => Buffer.byteLength(event.content, 'utf8') > this.maxContentBytes!)
+    ) {
+      throw new Error('content too long');
+    }
     this.events.push(...events);
   }
 

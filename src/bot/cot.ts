@@ -10,8 +10,9 @@ const ENDPOINTS: Record<TenantBrand, string> = {
 };
 
 const COT_UPDATE_THROTTLE_MS = 600;
-const COT_TOOL_OUTPUT_MAX = 1200;
-const COT_TEXT_MAX = 1200;
+const COT_EVENT_CONTENT_MAX_BYTES = 900;
+const COT_EVENT_TEXT_MAX_BYTES = 700;
+const COT_BOUNDED_TEXT_FIELDS = new Set(['query', 'delta', 'title', 'content', 'message']);
 // Bounds every CoT HTTP call. Without it a hung message_cot endpoint pins
 // start() — which runs before any agent event is drained and before the
 // plain-reply fallback — to undici's ~300s default.
@@ -195,9 +196,14 @@ export class CotPublisher {
 
   enqueue(eventType: string, content: unknown): void {
     if (this.disabled || !this.ref) return;
+    const serialized = serializeCotContent(content);
+    if (!serialized) {
+      log.warn('cot', 'event-skipped', { eventType, reason: 'content-too-long' });
+      return;
+    }
     this.buffer.push({
       event_type: eventType,
-      content: JSON.stringify(content),
+      content: serialized,
       timestamp: Date.now(),
     });
     this.scheduleFlush();
@@ -289,7 +295,7 @@ export async function consumeCotEvents(
         }
         publisher.enqueue('REASONING_MESSAGE_CONTENT', {
           messageId: reasoningMessageId,
-          delta: truncateCot(evt.delta, COT_TEXT_MAX),
+          delta: evt.delta,
         });
         continue;
       }
@@ -324,7 +330,7 @@ export async function consumeCotEvents(
           toolCallId: evt.id,
           role: 'tool',
           content: detailed
-            ? truncateCot(evt.output ?? '', COT_TOOL_OUTPUT_MAX)
+            ? evt.output ?? ''
             : brief
               ? cotBriefToolTitle(brief.name, brief.input, evt.isError ? 'error' : 'done')
               : '工具调用已完成',
@@ -348,7 +354,7 @@ export async function consumeCotEvents(
         }
         publisher.enqueue('TEXT_MESSAGE_CONTENT', {
           messageId: textMessageId,
-          delta: truncateCot(evt.delta, COT_TEXT_MAX),
+          delta: evt.delta,
         });
         continue;
       }
@@ -420,9 +426,30 @@ function cotToolIcon(name: string): string {
   return 'default';
 }
 
-function truncateCot(value: unknown, max: number): string {
-  const text = String(value ?? '');
-  return text.length > max ? `${text.slice(0, max)}...` : text;
+function serializeCotContent(content: unknown): string | undefined {
+  const serialized = JSON.stringify(content, (key, value) =>
+    typeof value === 'string' && COT_BOUNDED_TEXT_FIELDS.has(key)
+      ? truncateUtf8(value, COT_EVENT_TEXT_MAX_BYTES)
+      : value,
+  );
+  return Buffer.byteLength(serialized, 'utf8') <= COT_EVENT_CONTENT_MAX_BYTES
+    ? serialized
+    : undefined;
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  const suffix = '…';
+  const budget = maxBytes - Buffer.byteLength(suffix, 'utf8');
+  let bytes = 0;
+  let result = '';
+  for (const character of value) {
+    const size = Buffer.byteLength(character, 'utf8');
+    if (bytes + size > budget) break;
+    result += character;
+    bytes += size;
+  }
+  return result + suffix;
 }
 
 function stringValue(value: unknown): string | undefined {
