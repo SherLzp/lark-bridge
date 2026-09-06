@@ -306,6 +306,8 @@ grep '"event":"enter"' ~/.lark-channel/profiles/<profile>/logs/bridge-$(date +%Y
 
 ## 常见问题
 
+**长任务做一部分就停**：先区分日志里的正常回合结束与 idle timeout。Lark 本身不是任务时限；阶段进度应通过 commentary 汇报，已授权且可执行的剩余工作不应等待用户反复说“继续”。需要跨回合持续目标时，可明确告诉 Codex：“创建持续目标：完成……并验证，直到完成或遇到真实阻塞。”需启用 Codex 原生 `features.goals`。app-server adapter 跟踪原生 `thread/goal/updated` 状态；目标 active 时保留进程并接收原生后续 turn，不注入自动“继续”消息、不解析回复文字判断完成。目标完成、暂停、阻塞、额度限制、运行失败或 `/stop` 时结束；普通问答仍是一轮结束。主机休眠、服务重启和网络故障不属于这一保证。
+
 **bot 没反应 / agent 不回复**：通常是本机 `claude` 或 `codex` CLI 没登录，或者当前会话指向了不存在的工作目录。发 `/status` 看当前状态；`/new` 重开会话往往就好。
 
 **agent 子进程假死（卡片停在最后一帧不动）**：支持 idle 探活。agent 一段时间没输出就会被 SIGTERM kill，卡片末尾会标出自动终止原因。默认关闭。开启方式：`/config` 设全局值（分钟），或 `/timeout 10` 只对当前会话生效；`/timeout off` 关掉当前会话的探活；`/timeout default` 清掉会话覆盖，回退到全局设置。

@@ -102,6 +102,8 @@ class CodexAppServerRun implements AgentRun {
   private turnId: string | undefined;
   private terminal = false;
   private stopRequested = false;
+  private goalActive = false;
+  private awaitingGoalTurn = false;
 
   constructor(
     private readonly adapter: CodexAppServerAdapterOptions,
@@ -156,15 +158,19 @@ class CodexAppServerRun implements AgentRun {
       if (this.stopRequested || this.terminal || !this.threadId || !this.turnId) {
         return false;
       }
+      const expectedTurnId = this.turnId;
       const result = recordValue(
         await this.request('turn/steer', {
           threadId: this.threadId,
-          expectedTurnId: this.turnId,
+          expectedTurnId,
           clientUserMessageId: `${this.runId}:steer:${++this.steerId}`,
           input: [{ type: 'text', text: prompt }],
         }),
       );
-      this.turnId = stringValue(result?.turnId) ?? this.turnId;
+      // A native continuation may already have replaced the acknowledged turn.
+      if (this.turnId === expectedTurnId) {
+        this.turnId = stringValue(result?.turnId) ?? this.turnId;
+      }
       return true;
     } catch (error) {
       log.warn('app-server', 'steer-deferred', {
@@ -257,7 +263,8 @@ class CodexAppServerRun implements AgentRun {
           : {}),
       }),
     )?.turn;
-    this.turnId = requiredString(turn, 'turn.id', 'id');
+    const startedTurnId = requiredString(turn, 'turn.id', 'id');
+    if (!this.terminal && !this.awaitingGoalTurn) this.turnId ??= startedTurnId;
   }
 
   private threadParams(threadId?: string): Record<string, unknown> {
@@ -298,9 +305,22 @@ class CodexAppServerRun implements AgentRun {
   }
 
   private notification(method: string, params: Record<string, unknown>): void {
+    if (this.terminal) return;
     const threadId = stringValue(params.threadId);
     const turnId = stringValue(params.turnId) ?? stringValue(recordValue(params.turn)?.id);
     if (threadId && this.threadId && threadId !== this.threadId) return;
+    // Goals belong to the thread, and Codex starts their continuation turns itself.
+    if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
+      this.goalActive = method === 'thread/goal/updated'
+        && recordValue(params.goal)?.status === 'active';
+      if (this.awaitingGoalTurn && !this.goalActive) this.finishTurn({ status: 'completed' });
+      return;
+    }
+    if (method === 'turn/started') {
+      if (turnId) this.turnId = turnId;
+      this.awaitingGoalTurn = false;
+      return;
+    }
     if (turnId && this.turnId && turnId !== this.turnId) return;
     if (method === 'item/started' || method === 'item/completed') {
       const item = normalizeItem(recordValue(params.item));
@@ -320,23 +340,34 @@ class CodexAppServerRun implements AgentRun {
       return;
     }
     if (method === 'turn/completed') {
-      const status = stringValue(recordValue(params.turn)?.status) ?? 'failed';
-      this.terminal = true;
-      if (status === 'completed') {
-        this.publish(this.translator.translate({ type: 'turn.completed' }));
-      } else if (status === 'interrupted') {
-        this.publish(this.translator.finish('interrupted'));
-      } else {
-        this.publish(
-          this.translator.translate({
-            type: 'turn.failed',
-            error: recordValue(params.turn)?.error,
-          }),
-        );
+      const turn = recordValue(params.turn) ?? {};
+      if (turn.status === 'completed' && this.goalActive && !this.stopRequested) {
+        this.publish(this.translator.continueTurn());
+        this.turnId = undefined;
+        this.awaitingGoalTurn = true;
+        return;
       }
-      this.queue.close();
-      this.child.stdin.end();
+      this.finishTurn(turn);
     }
+  }
+
+  private finishTurn(turn: Record<string, unknown>): void {
+    const status = this.stopRequested ? 'interrupted' : stringValue(turn.status) ?? 'failed';
+    this.terminal = true;
+    if (status === 'completed') {
+      this.publish(this.translator.translate({ type: 'turn.completed' }));
+    } else if (status === 'interrupted') {
+      this.publish(this.translator.finish('interrupted'));
+    } else {
+      this.publish(
+        this.translator.translate({
+          type: 'turn.failed',
+          error: turn.error,
+        }),
+      );
+    }
+    this.queue.close();
+    this.child.stdin.end();
   }
 
   private request(method: string, params: unknown): Promise<unknown> {

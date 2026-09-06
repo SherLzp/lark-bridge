@@ -12,6 +12,45 @@ afterEach(async () => {
 });
 
 describe('CodexAppServerAdapter', () => {
+  it.each(['complete', 'blocked', 'paused', 'budgetLimited', 'usageLimited', 'cleared', 'stop'])(
+    'keeps an active goal alive across turns, then handles %s', async (goalEnd) => {
+      const fake = await createFakeAppServer(true, goalEnd);
+      cleanups.push(fake.dir);
+      const run = new CodexAppServerAdapter({ binary: fake.path, profileStateDir: fake.dir })
+        .run({ runId: 'goal-run', prompt: 'finish the goal', cwd: fake.dir });
+      try {
+        const iterator = run.events[Symbol.asyncIterator]();
+        await iterator.next();
+        expect(await run.steer?.('continue')).toBe(true);
+        const progress: AgentEvent[] = [];
+        while (true) {
+          const next = await iterator.next();
+          expect(next.done).toBe(false);
+          expect(next.value.type).not.toBe('done');
+          progress.push(next.value);
+          if (next.value.type === 'thinking' && next.value.delta === 'second turn') break;
+        }
+        expect(progress).toContainEqual({ type: 'text', delta: 'done' });
+        expect(await run.waitForExit(20)).toBe(false);
+        if (goalEnd === 'stop') await run.stop();
+        else expect(await run.steer?.('finish')).toBe(true);
+        expect((await collect(iterator)).at(-1)).toMatchObject({
+          type: 'done', terminationReason: goalEnd === 'stop' ? 'interrupted' : 'normal',
+        });
+        expect(await run.waitForExit(1_000)).toBe(true);
+        const record = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+        expect(record.requests.filter((r: { method: string }) => r.method === 'turn/steer')
+          .map((r: { params: { expectedTurnId: string } }) => r.params.expectedTurnId))
+          .toEqual(goalEnd === 'stop' ? ['turn-1'] : ['turn-1', 'turn-2']);
+        if (goalEnd === 'stop') expect(record.requests).toContainEqual(expect.objectContaining({
+          method: 'turn/interrupt', params: { threadId: 'thread-1', turnId: 'turn-2' },
+        }));
+      } finally {
+        await run.stop();
+      }
+    },
+  );
+
   it('steers an active turn and streams commands, files, commentary, and final text', async () => {
     const fake = await createFakeAppServer();
     cleanups.push(fake.dir);
@@ -90,7 +129,7 @@ async function collect(iterator: AsyncIterator<AgentEvent>): Promise<AgentEvent[
   }
 }
 
-async function createFakeAppServer(): Promise<{
+async function createFakeAppServer(goal = false, goalEnd = 'complete'): Promise<{
   dir: string;
   path: string;
   recordPath: string;
@@ -104,6 +143,7 @@ async function createFakeAppServer(): Promise<{
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const requests = [];
+let turnId = 'turn-1';
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -115,15 +155,33 @@ rl.on('line', (line) => {
     send({ id: message.id, result: { thread: { id: 'thread-1' } } });
   } else if (message.method === 'turn/start') {
     send({ id: message.id, result: { turn: { id: 'turn-1' } } });
+  } else if (message.method === 'turn/interrupt') {
+    send({ id: message.id, result: {} });
+    send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: turnId, status: 'interrupted' } } });
   } else if (message.method === 'turn/steer') {
-    send({ id: message.id, result: { turnId: 'turn-1' } });
+    if (turnId === 'turn-2') {
+      send({ id: message.id, result: { turnId } });
+      send({ method: ${JSON.stringify(goalEnd === 'cleared' ? 'thread/goal/cleared' : 'thread/goal/updated')}, params: { threadId: 'thread-1', turnId, goal: { status: ${JSON.stringify(goalEnd)} } } });
+      send({ method: 'item/completed', params: { threadId: 'thread-1', turnId, item: { id: 'final', type: 'agentMessage', text: 'all verified', phase: 'final_answer' } } });
+      send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: turnId, status: 'completed' } } });
+      return;
+    }
+    if (!${goal}) send({ id: message.id, result: { turnId: 'turn-1' } });
     send({ method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', summaryIndex: 0, delta: 'I will verify the current behavior before changing it.' } });
     send({ method: 'item/started', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', status: 'inProgress' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', aggregatedOutput: '/repo\\n', exitCode: 0, status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'patch-1', type: 'fileChange', changes: [{ path: 'src/a.ts', kind: 'update' }], status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'message-1', type: 'agentMessage', text: 'working on the steer', phase: 'commentary' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'message-2', type: 'agentMessage', text: 'done', phase: 'final_answer' } } });
+    if (${goal}) send({ method: 'thread/goal/updated', params: { threadId: 'thread-1', turnId, goal: { status: 'active' } } });
     send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } } });
+    if (${goal}) {
+      turnId = 'turn-2';
+      send({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id: turnId, status: 'inProgress' } } });
+      send({ method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thread-1', turnId, delta: 'second turn' } });
+      // A steer acknowledgement can arrive after the native next turn has started.
+      send({ id: message.id, result: { turnId: 'turn-1' } });
+    }
   }
 });
 rl.on('close', () => {

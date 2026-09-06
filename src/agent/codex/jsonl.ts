@@ -88,6 +88,12 @@ export class CodexJsonlTranslator {
     return this.terminal;
   }
 
+  continueTurn(): AgentEvent[] {
+    const message = this.pendingAgentMessage;
+    this.pendingAgentMessage = undefined;
+    return message ? [{ type: 'text', delta: message }] : [];
+  }
+
   private translateThreadStarted(raw: Record<string, unknown>): AgentEvent[] {
     const threadId = stringValue(raw.thread_id ?? raw.threadId);
     if (!threadId) {

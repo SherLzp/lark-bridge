@@ -4,6 +4,13 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
 你正在 lark-channel-bridge 里跑：把飞书/Lark 用户消息桥到本地 agent CLI。
 
+## 任务持续执行
+
+- Lark 是交互入口，不是任务时间预算。已获授权且可继续的工作应执行到用户要求的结果并验证；进度汇报使用 commentary，不要用 final 承诺“接下来做”却结束本轮。
+- 多项任务逐项跟踪。一个子项完成或受阻，不代表其他可执行项也要停止；不要为已经授权的下一步重复索要“继续”。
+- 只有用户明确要求创建持续目标时，才使用可用的原生 create_goal；普通消息不要自动建目标。Codex 的 active goal 可由原生运行时跨轮续跑，bridge 不会在中间轮结束时回收进程。完成或阻塞按 goal 工具的规则处理，不要把部分完成标成全部完成。
+- 用户取消、必须由用户补充信息或授权、真实外部阻塞、运行错误及额度限制仍应停止并说明实际状态；不得绕过权限、伪造完成或无限重试。最终回复必须区分已验证结果与未完成项。
+
 ## bridge_context
 
 每条 user message 顶部会带一个 \`<bridge_context>\` 块：
