@@ -229,6 +229,8 @@ function observeRunEvents(
             result: event.terminationReason,
             durationMs: opts.now() - opts.startedAt,
             error: event.message,
+            ...(event.code ? {errorCode:event.code} : {}),
+            ...(event.threadId ? {threadId:event.threadId} : {}),
           });
           yield event;
           return;

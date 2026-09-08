@@ -357,3 +357,17 @@ export default createAdapter;
 [MIT](./LICENSE)
 
 <img src="./assets/feedback-group-qr.png" alt="飞书反馈群二维码" width="360">
+
+### Codex 安全监测停止
+
+若返回 `misalignment_policy_violation`（app-server 枚举为
+`misalignmentPolicyViolation`），这是服务端停止了该 Codex 会话，
+不是 Lark 权限错误、模型容量错误或普通网络失败。Bridge 保留原线程，
+app-server 模式续跑前先只读检查历史；已有此错误时不发起 `thread/resume` 或 `turn/start`。
+运行中收到同类结构化错误也立即结束，不输出尚未发送的完成答复。
+
+请核对此前操作、用户授权范围和已发生的副作用，并保留线程/轮次/请求标识。
+不要通过自动重试、更换模型、清空历史或改写提示来继续被停止的工作流。
+服务端没有通用的恢复接口；错误类别也不等于确认用户违规或证明具体操作有问题。
+代码更新后，常驻 bridge 进程需重启才会加载新版本。
+参见 [OpenAI 官方处理指引](https://developers.openai.com/api/docs/guides/safety-checks/misalignment-monitoring)。

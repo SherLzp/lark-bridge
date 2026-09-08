@@ -15,7 +15,7 @@ import type {
   AgentRun,
   AgentRunOptions,
 } from '../types';
-import { CodexJsonlTranslator } from './jsonl';
+import { CodexJsonlTranslator, isCodexSafetyStop } from './jsonl';
 
 export interface CodexAppServerAdapterOptions {
   binary: string;
@@ -236,6 +236,22 @@ class CodexAppServerRun implements AgentRun {
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     await this.notify('initialized');
+    if (this.options.threadId) {
+      const response = recordValue(await this.request('thread/read', {
+        threadId: this.options.threadId, includeTurns: true,
+      }));
+      const history = recordValue(response?.thread);
+      if (!history || !Array.isArray(history.turns)) {
+        throw new Error('Codex 会话历史读取不完整，未启动续跑。');
+      }
+      const blocked = history.turns.map(recordValue).find(turn => isCodexSafetyStop(turn?.error));
+      if (blocked) {
+        this.threadId = this.options.threadId;
+        this.publish(this.translator.translate({type:'thread.started',thread_id:this.threadId}));
+        this.finishTurn({status:'failed',error:blocked.error});
+        return;
+      }
+    }
     const thread = this.options.threadId
       ? await this.request('thread/resume', this.threadParams(this.options.threadId))
       : await this.request('thread/start', this.threadParams());
@@ -322,6 +338,10 @@ class CodexAppServerRun implements AgentRun {
       return;
     }
     if (turnId && this.turnId && turnId !== this.turnId) return;
+    if (method === 'error' && isCodexSafetyStop(params.error)) {
+      this.finishTurn({status:'failed',error:params.error});
+      return;
+    }
     if (method === 'item/started' || method === 'item/completed') {
       const item = normalizeItem(recordValue(params.item));
       if (item) {

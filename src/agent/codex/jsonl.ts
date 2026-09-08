@@ -46,6 +46,7 @@ export class CodexJsonlTranslator {
           this.translateTerminalError(raw, 'codex turn failed'),
         );
       case 'error':
+        if (isCodexSafetyStop(raw.error)) return this.translateTerminalError(raw, 'codex safety stop');
         return this.translateNonTerminalError(raw, 'codex error');
       default:
         this.drift.unknownEvents++;
@@ -239,10 +240,16 @@ export class CodexJsonlTranslator {
   private translateTerminalError(raw: Record<string, unknown>, fallback: string): AgentEvent[] {
     this.terminal = true;
     const message = errorMessage(raw, fallback);
+    const safetyStop = isCodexSafetyStop(raw.error);
+    // Do not flush an unverified final after the provider stops the workflow.
+    if (safetyStop) this.pendingAgentMessage = undefined;
     return [
       {
         type: 'error',
-        message: truncate(message, 4096),
+        message: truncate(safetyStop
+          ? `Codex 安全监测已停止此会话（misalignment_policy_violation）。已阻止续跑；请先审查此前操作，不会自动重试或切换模型。\n${message}`
+          : message, 4096),
+        ...(safetyStop ? { code: 'misalignment_policy_violation', ...(this.threadId ? {threadId:this.threadId} : {}) } : {}),
         terminationReason: 'failed',
       },
     ];
@@ -288,4 +295,11 @@ function errorMessage(raw: Record<string, unknown>, fallback: string): string {
 
 function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
+}
+
+/** Match provider codes, never classify a safety stop from user-controlled prose. */
+export function isCodexSafetyStop(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const code = error.codexErrorInfo ?? error.codex_error_info ?? error.code;
+  return code === 'misalignmentPolicyViolation' || code === 'misalignment_policy_violation';
 }

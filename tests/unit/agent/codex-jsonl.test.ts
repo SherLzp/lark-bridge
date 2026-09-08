@@ -330,3 +330,14 @@ describe('Codex JSONL translator', () => {
     ]);
   });
 });
+
+
+describe('Codex safety stops', () => {
+  it.each([{codexErrorInfo:'misalignmentPolicyViolation'},{codex_error_info:'misalignment_policy_violation'},{code:'misalignment_policy_violation'}])('preserves a structured safety stop and discards an unsent final', info => {
+    const t = new CodexJsonlTranslator();
+    t.translate({type:'agent_message',message:'unverified completion'});
+    const events=t.translate({type:'error',error:{message:'provider safety stop',...info}});
+    expect(events).toEqual([expect.objectContaining({type:'error',code:'misalignment_policy_violation'})]);
+    expect(t.translate({type:'turn.completed'})).toEqual([]);
+  });
+});

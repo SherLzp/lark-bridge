@@ -51,6 +51,35 @@ describe('CodexAppServerAdapter', () => {
     },
   );
 
+  it('stops a safety-blocked thread after read-only inspection, before resume or turn start', async () => {
+    const fake = await createFakeAppServer(false, 'complete', true);
+    cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
+      .run({runId:'blocked-run',prompt:'continue',cwd:fake.dir,threadId:'thread-1'});
+    try {
+      const events = await collect(run.events[Symbol.asyncIterator]());
+      expect(events.at(-1)).toMatchObject({type:'error',code:'misalignment_policy_violation'});
+      expect(await run.waitForExit(1000)).toBe(true);
+      const record = JSON.parse(await readFile(fake.recordPath,'utf8'));
+      expect(record.requests.map((r:{method:string})=>r.method)).toEqual(['initialize','initialized','thread/read']);
+    } finally { await run.stop(); }
+  });
+
+  it('reads an ordinary thread then resumes it normally', async () => {
+    const fake=await createFakeAppServer(); cleanups.push(fake.dir);
+    const run=new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
+      .run({runId:'resume-run',prompt:'ordinary work',cwd:fake.dir,threadId:'thread-1'});
+    try {
+      const it=run.events[Symbol.asyncIterator](); await it.next();
+      expect(await run.steer?.('finish')).toBe(true);
+      expect((await collect(it)).at(-1)).toMatchObject({type:'done'});
+      await run.waitForExit(1000);
+      const record=JSON.parse(await readFile(fake.recordPath,'utf8'));
+      expect(record.requests.map((r:{method:string})=>r.method).slice(0,5))
+        .toEqual(['initialize','initialized','thread/read','thread/resume','turn/start']);
+    } finally { await run.stop(); }
+  });
+
   it('steers an active turn and streams commands, files, commentary, and final text', async () => {
     const fake = await createFakeAppServer();
     cleanups.push(fake.dir);
@@ -129,7 +158,7 @@ async function collect(iterator: AsyncIterator<AgentEvent>): Promise<AgentEvent[
   }
 }
 
-async function createFakeAppServer(goal = false, goalEnd = 'complete'): Promise<{
+async function createFakeAppServer(goal = false, goalEnd = 'complete', safetyBlocked = false): Promise<{
   dir: string;
   path: string;
   recordPath: string;
@@ -151,10 +180,13 @@ rl.on('line', (line) => {
   requests.push(message);
   if (message.method === 'initialize') {
     send({ id: message.id, result: { userAgent: 'fake', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'linux' } });
-  } else if (message.method === 'thread/start') {
+  } else if (message.method === 'thread/read') {
+    send({ id: message.id, result: { thread: { id: 'thread-1', turns: ${safetyBlocked ? JSON.stringify([{id:'old-turn',status:'failed',error:{message:'provider stopped this conversation',codexErrorInfo:'misalignmentPolicyViolation'}}]) : '[]'} } } });
+  } else if (message.method === 'thread/start' || message.method === 'thread/resume') {
     send({ id: message.id, result: { thread: { id: 'thread-1' } } });
   } else if (message.method === 'turn/start') {
     send({ id: message.id, result: { turn: { id: 'turn-1' } } });
+    if (${safetyBlocked}) send({method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'failed',error:{message:'provider safety stop',codexErrorInfo:'misalignmentPolicyViolation'}}}});
   } else if (message.method === 'turn/interrupt') {
     send({ id: message.id, result: {} });
     send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: turnId, status: 'interrupted' } } });
