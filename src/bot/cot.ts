@@ -40,10 +40,12 @@ export class CotClient {
       body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
       signal: AbortSignal.timeout(COT_REQUEST_TIMEOUT_MS),
     });
-    if (!resp.ok) throw new Error(`tenant token HTTP ${resp.status}`);
+    if (!resp.ok) throw Object.assign(new Error(`tenant token HTTP ${resp.status}`), {
+      retryable: resp.status === 429 || resp.status >= 500,
+    });
     const data = await resp.json() as { code?: number; msg?: string; tenant_access_token?: string; expire?: number };
     if (data.code !== 0 || !data.tenant_access_token) {
-      throw new Error(`tenant token failed: code=${data.code ?? '?'} msg=${data.msg ?? '<no msg>'}`);
+      throw Object.assign(new Error(`tenant token failed: code=${data.code ?? '?'} msg=${data.msg ?? '<no msg>'}`), { retryable: false });
     }
     this.token = data.tenant_access_token;
     const expireSeconds = typeof data.expire === 'number' ? data.expire : 7200;
@@ -62,12 +64,14 @@ export class CotClient {
         ...(init.headers ?? {}),
       },
     });
-    if (!resp.ok) throw new Error(`COT HTTP ${resp.status}`);
+    if (!resp.ok) throw Object.assign(new Error(`COT HTTP ${resp.status}`), {
+      retryable: resp.status === 429 || resp.status >= 500,
+    });
     const text = await resp.text();
     if (!text) return {};
     const data = JSON.parse(text) as { code?: number; msg?: string; data?: Record<string, unknown> } & Record<string, unknown>;
     if (data.code !== undefined && data.code !== 0) {
-      throw new Error(`COT API failed: code=${data.code} msg=${data.msg ?? '<no msg>'}`);
+      throw Object.assign(new Error(`COT API failed: code=${data.code} msg=${data.msg ?? '<no msg>'}`), { retryable: false });
     }
     return data.data ?? data;
   }
@@ -224,7 +228,7 @@ export class CotPublisher {
       log.info('cot', 'completed', { cotId: this.ref.cotId, reason });
     } catch (err) {
       this.disabled = true;
-      this.degradedReason = err instanceof Error ? err.message : String(err);
+      this.degradedReason = cotErrorReason(err);
       log.warn('cot', 'complete-failed', { err: this.degradedReason });
       this.onDegraded?.(this.degradedReason);
     }
@@ -250,7 +254,7 @@ export class CotPublisher {
     this.flushing = this.client.update(this.ref, events)
       .catch((err) => {
         this.disabled = true;
-        this.degradedReason = err instanceof Error ? err.message : String(err);
+        this.degradedReason = cotErrorReason(err);
         log.warn('cot', 'update-failed', { err: this.degradedReason });
         this.onDegraded?.(this.degradedReason);
       })
@@ -276,7 +280,7 @@ export function finalAnswerOnlyState(state: RunState): RunState {
 export async function consumeCotEvents(
   events: AsyncIterable<AgentEvent>,
   publisher: CotPublisher,
-  opts: { detail: CotMessagesMode; showTools?: boolean },
+  opts: { detail: CotMessagesMode; showTools?: boolean; onStatus?: (snapshot: string) => void },
 ): Promise<void> {
   let reasoningOpen = false;
   let textStepOpen = false;
@@ -291,6 +295,7 @@ export async function consumeCotEvents(
   const startedAt = Date.now();
   let lastActivityAt: number | undefined;
   let lastActivity = '尚未收到执行事件';
+  let latestProgress = '';
   let statusIndex = 0;
   let statusStep: { stepId: string; stepName: string } | undefined;
   // Observation only: this timer never interrupts the agent or invents progress.
@@ -303,7 +308,6 @@ export async function consumeCotEvents(
   }
 
   function publishStatus(): void {
-    if (publisher.disabled) return;
     const now = Date.now();
     const silentSeconds = Math.floor((now - (lastActivityAt ?? startedAt)) / 1000);
     const lastTime = lastActivityAt === undefined ? '无'
@@ -314,6 +318,7 @@ export async function consumeCotEvents(
       stepName: `已运行 ${Math.floor((now - startedAt) / 60_000)} 分钟｜最近事件：${lastActivity}｜${lastTime}`
         + (silentSeconds >= 120 ? `｜暂无新进展（${silentSeconds} 秒）` : ''),
     };
+    opts.onStatus?.(`${statusStep.stepName}${latestProgress ? `\n最近进度片段：\n${latestProgress}` : ''}`);
     publisher.enqueue('STEP_STARTED', statusStep);
   }
 
@@ -393,6 +398,7 @@ export async function consumeCotEvents(
         continue;
       }
       if (evt.type === 'text') {
+        latestProgress = ((textMessageOpen ? latestProgress : '') + evt.delta).slice(-1500);
         closeReasoningIfNeeded();
         if (!textStepOpen) {
           textStepOpen = true;
@@ -516,4 +522,10 @@ function truncateUtf8(value: string, maxBytes: number): string {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
+}
+
+function cotErrorReason(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const code = (err.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' ? `${err.message} (${code})` : err.message;
 }

@@ -1,3 +1,4 @@
+import { ProgressRecovery } from './progress-recovery';
 import type {
   LarkChannel,
   LarkChannelOptions,
@@ -1106,7 +1107,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   try {
     if (cotEnabled) {
-      let degradedNotice: Promise<void> | undefined;
+      const recovery = new ProgressRecovery(cotClient, sendOpts.replyTo, sendOpts.replyInThread);
       const cotPublisher = new CotPublisher({
         client: cotClient,
         chatId,
@@ -1119,7 +1120,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         scope,
         inputPreview: lastMsg.content,
         onDegraded: (reason) => {
-          degradedNotice = sendCotDegradedNotice({ channel, chatId, scope, sendOpts, reason });
+          recovery.start(reason);
         },
       });
       await cotPublisher.start();
@@ -1127,6 +1128,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         const cotDone = consumeCotEvents(execution.subscribe(), cotPublisher, {
           detail: cotMessages,
           showTools: getShowToolCalls(controls.cfg),
+          onStatus: (snapshot) => recovery.update(snapshot),
         });
         const finalState = await processAgentStream(
           handle,
@@ -1137,16 +1139,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           async () => {},
         );
         await cotDone;
-        await sendFinalReply({
-          channel,
-          chatId,
-          scope,
-          state: finalAnswerOnlyState(finalState),
-          replyMode,
-          sendOpts,
-          cardRenderOptions,
-        });
-        await degradedNotice;
+        try {
+          await sendFinalReply({
+            channel,
+            chatId,
+            scope,
+            state: finalAnswerOnlyState(finalState),
+            replyMode,
+            sendOpts,
+            cardRenderOptions,
+          });
+        } finally {
+          await recovery.finish(finalState.terminal);
+        }
         return;
       }
       log.warn('cot', 'fallback-existing-reply', { reason: 'create-disabled' });
@@ -1534,32 +1539,6 @@ async function sendFinalReply(input: {
 function requireMessageReceipt(result: { messageId?: string }, type: string): void {
   if (!result.messageId?.trim()) {
     throw new Error(`final ${type} reply missing message receipt`);
-  }
-}
-
-async function sendCotDegradedNotice(input: {
-  channel: LarkChannel;
-  chatId: string;
-  scope: string;
-  sendOpts: { replyTo: string; replyInThread?: boolean };
-  reason: string;
-}): Promise<void> {
-  log.warn('cot', 'degraded', {
-    scope: input.scope,
-    reason: input.reason,
-    replyInThread: input.sendOpts.replyInThread === true,
-  });
-  try {
-    await input.channel.send(
-      input.chatId,
-      { markdown: '进度同步失败，当前过程显示可能已过时。这不代表任务已停止；结束状态将另行发送。' },
-      input.sendOpts,
-    );
-  } catch (err) {
-    log.warn('cot', 'degraded-notice-failed', {
-      scope: input.scope,
-      err: err instanceof Error ? err.message : String(err),
-    });
   }
 }
 

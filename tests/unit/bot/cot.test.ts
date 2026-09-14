@@ -62,6 +62,31 @@ describe('COT event mapping', () => {
     expect(publisher.disabled).toBe(true);
   });
 
+  it('keeps providing recovery snapshots when the COT publisher is disabled', async () => {
+    vi.useFakeTimers();
+    const client = new FakeCotClient();
+    const onStatus = vi.fn();
+    const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'recovery-status', scope: 'oc_chat', inputPreview: 'run' });
+    let release!: () => void;
+    async function* stream(): AsyncIterable<AgentEvent> {
+      yield { type: 'text', delta: 'checking the source' };
+      await new Promise<void>(resolve => { release = resolve; });
+      yield { type: 'done', terminationReason: 'normal' };
+    }
+    try {
+      await publisher.start();
+      const task = consumeCotEvents(stream(), publisher, { detail: 'brief', onStatus });
+      await vi.advanceTimersByTimeAsync(601);
+      publisher.disabled = true;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onStatus).toHaveBeenCalled();
+      expect(onStatus.mock.calls.at(-1)?.[0]).toContain('checking the source');
+      release();
+      await task;
+    } finally { vi.useRealTimers(); }
+  });
+
   it('reports a COT sync failure before the agent finishes', async () => {
     vi.useFakeTimers();
     const client = new FakeCotClient();
