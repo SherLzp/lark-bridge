@@ -172,6 +172,8 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 开启 COT 后，bridge 会把过程消息和最终答案拆成两条消息。过程消息用于追踪 agent 做了什么；最终答案仍由 agent 原始文本生成，bridge 不做启发式过滤。若 agent 把最终答案也作为普通流式文本输出，COT 过程消息中可能会出现对应片段。
 
+长任务的 COT 过程每 60 秒记录运行时长、最近收到的执行事件及其 UTC 时间；连续 120 秒没有执行事件时明确显示“暂无新进展”，不会因此中断任务。计时刷新不是新的执行活动，也不代表业务结果已验证。进度同步失败会立即尝试另发提示，不等任务结束；Codex 明确标记的 commentary 会及时转发，不缓存到下一次工具调用。
+
 ## lark-cli 身份策略
 
 每个 profile 都使用当前 profile 的 lark-cli 目录：`~/.lark-channel/profiles/<profile>/lark-cli`。agent 子进程会收到指向这个目录的 `LARKSUITE_CLI_CONFIG_DIR`，所以一个 profile 里的个人授权不会共享给另一个 profile。

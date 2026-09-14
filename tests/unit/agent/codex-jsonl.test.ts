@@ -2,6 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { CodexJsonlTranslator } from '../../../src/agent/codex/jsonl.js';
 
 describe('Codex JSONL translator', () => {
+  it('forwards explicit commentary immediately, once per item, without promoting it to a final', () => {
+    const t = new CodexJsonlTranslator();
+    const item = { id: 'progress-1', type: 'agent_message', phase: 'commentary', text: 'Still checking.' };
+    expect(t.translate({ type: 'item.completed', item })).toEqual([
+      { type: 'text', delta: 'Still checking.\n\n' },
+    ]);
+    expect(t.translate({ type: 'item.completed', item })).toEqual([]);
+    expect(t.translate({ type: 'turn.completed' })).toEqual([
+      { type: 'done', threadId: undefined, terminationReason: 'normal' },
+    ]);
+  });
+
   it('translates thread, text, command execution, usage, and completion events', () => {
     const t = new CodexJsonlTranslator();
 

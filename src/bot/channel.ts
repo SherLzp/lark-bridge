@@ -1106,6 +1106,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   try {
     if (cotEnabled) {
+      let degradedNotice: Promise<void> | undefined;
       const cotPublisher = new CotPublisher({
         client: cotClient,
         chatId,
@@ -1117,6 +1118,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         runId: execution.runId,
         scope,
         inputPreview: lastMsg.content,
+        onDegraded: (reason) => {
+          degradedNotice = sendCotDegradedNotice({ channel, chatId, scope, sendOpts, reason });
+        },
       });
       await cotPublisher.start();
       if (!cotPublisher.disabled) {
@@ -1133,15 +1137,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           async () => {},
         );
         await cotDone;
-        if (cotPublisher.degradedReason) {
-          await sendCotDegradedNotice({
-            channel,
-            chatId,
-            scope,
-            sendOpts,
-            reason: cotPublisher.degradedReason,
-          });
-        }
         await sendFinalReply({
           channel,
           chatId,
@@ -1151,6 +1146,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           sendOpts,
           cardRenderOptions,
         });
+        await degradedNotice;
         return;
       }
       log.warn('cot', 'fallback-existing-reply', { reason: 'create-disabled' });
@@ -1556,7 +1552,7 @@ async function sendCotDegradedNotice(input: {
   try {
     await input.channel.send(
       input.chatId,
-      { markdown: 'COT 过程消息更新失败，已停止展示过程；最终答案仍会继续发送。' },
+      { markdown: '进度同步失败，当前过程显示可能已过时。这不代表任务已停止；结束状态将另行发送。' },
       input.sendOpts,
     );
   } catch (err) {

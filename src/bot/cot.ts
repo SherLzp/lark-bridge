@@ -140,6 +140,7 @@ export class CotPublisher {
   private buffer: CotEvent[] = [];
   private flushing: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private readonly onDegraded?: (reason: string) => void;
 
   constructor(opts: {
     client: Pick<CotClient, 'create' | 'update' | 'complete'>;
@@ -148,6 +149,7 @@ export class CotPublisher {
     runId: string;
     scope: string;
     inputPreview: string;
+    onDegraded?: (reason: string) => void;
   }) {
     this.client = opts.client;
     this.chatId = opts.chatId;
@@ -155,6 +157,7 @@ export class CotPublisher {
     this.runId = opts.runId;
     this.scope = opts.scope;
     this.inputPreview = opts.inputPreview;
+    this.onDegraded = opts.onDegraded;
   }
 
   async start(): Promise<void> {
@@ -190,7 +193,7 @@ export class CotPublisher {
     });
     this.enqueue('STEP_STARTED', {
       stepId: `step-understand-${this.runId}`,
-      stepName: '理解用户问题',
+      stepName: '等待执行事件',
     });
   }
 
@@ -220,7 +223,10 @@ export class CotPublisher {
       await this.client.complete(this.ref, reason);
       log.info('cot', 'completed', { cotId: this.ref.cotId, reason });
     } catch (err) {
-      log.warn('cot', 'complete-failed', { err: err instanceof Error ? err.message : String(err) });
+      this.disabled = true;
+      this.degradedReason = err instanceof Error ? err.message : String(err);
+      log.warn('cot', 'complete-failed', { err: this.degradedReason });
+      this.onDegraded?.(this.degradedReason);
     }
   }
 
@@ -246,6 +252,7 @@ export class CotPublisher {
         this.disabled = true;
         this.degradedReason = err instanceof Error ? err.message : String(err);
         log.warn('cot', 'update-failed', { err: this.degradedReason });
+        this.onDegraded?.(this.degradedReason);
       })
       .finally(() => {
         this.flushing = undefined;
@@ -281,10 +288,49 @@ export async function consumeCotEvents(
   let reasoningMessageIndex = 0;
   let reasoningBlockId: string | undefined;
   const finalStepId = `step-process-${publisher.runId}`;
+  const startedAt = Date.now();
+  let lastActivityAt: number | undefined;
+  let lastActivity = '尚未收到执行事件';
+  let statusIndex = 0;
+  let statusStep: { stepId: string; stepName: string } | undefined;
+  // Observation only: this timer never interrupts the agent or invents progress.
+  const statusTimer = setInterval(publishStatus, 60_000);
+  statusTimer.unref();
+
+  function closeStatus(): void {
+    if (statusStep) publisher.enqueue('STEP_FINISHED', statusStep);
+    statusStep = undefined;
+  }
+
+  function publishStatus(): void {
+    if (publisher.disabled) return;
+    const now = Date.now();
+    const silentSeconds = Math.floor((now - (lastActivityAt ?? startedAt)) / 1000);
+    const lastTime = lastActivityAt === undefined ? '无'
+      : new Date(lastActivityAt).toISOString().slice(11, 19) + ' UTC';
+    closeStatus();
+    statusStep = {
+      stepId: `status-${publisher.runId}-${++statusIndex}`,
+      stepName: `已运行 ${Math.floor((now - startedAt) / 60_000)} 分钟｜最近事件：${lastActivity}｜${lastTime}`
+        + (silentSeconds >= 120 ? `｜暂无新进展（${silentSeconds} 秒）` : ''),
+    };
+    publisher.enqueue('STEP_STARTED', statusStep);
+  }
 
   try {
     for await (const evt of events) {
       if (evt.type === 'system' || evt.type === 'usage') continue;
+      if (evt.type !== 'done' && evt.type !== 'error') {
+        if (lastActivityAt === undefined) publisher.enqueue('STEP_FINISHED', {
+          stepId: `step-understand-${publisher.runId}`, stepName: '等待执行事件',
+        });
+        lastActivityAt = Date.now();
+        lastActivity = {
+          thinking: '收到思考摘要', tool_use: '工具调用开始', tool_result: '工具返回',
+          text: '收到进度说明', final_text: '收到最终结果',
+        }[evt.type];
+      }
+
       if (evt.type === 'thinking') {
         closeTextIfNeeded();
         if (opts.detail !== 'detailed') continue;
@@ -368,6 +414,8 @@ export async function consumeCotEvents(
       }
       if (evt.type === 'final_text') continue;
       if (evt.type === 'done' || evt.type === 'error') {
+        clearInterval(statusTimer);
+        closeStatus();
         closeReasoningIfNeeded();
         closeTextIfNeeded();
         if (textStepOpen) {
@@ -393,10 +441,16 @@ export async function consumeCotEvents(
     }
     closeReasoningIfNeeded();
     closeTextIfNeeded();
+    clearInterval(statusTimer);
+    closeStatus();
     await publisher.finish('done');
   } catch (err) {
+    clearInterval(statusTimer);
+    closeStatus();
     log.warn('cot', 'consume-failed', { err: err instanceof Error ? err.message : String(err) });
     await publisher.finish('error');
+  } finally {
+    clearInterval(statusTimer);
   }
 
   function closeReasoningIfNeeded(): void {

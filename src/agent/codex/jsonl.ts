@@ -13,6 +13,7 @@ export class CodexJsonlTranslator {
   private terminal = false;
   private lastNonTerminalError: string | undefined;
   private pendingAgentMessage: string | undefined;
+  private lastCommentaryId: string | undefined;
   private readonly startedItems = new Set<string>();
   private drift: ProtocolDriftState = {
     unknownEvents: 0,
@@ -131,7 +132,7 @@ export class CodexJsonlTranslator {
     if (!item) return [];
     if (item.type === 'agent_message') {
       const message = stringValue(item.text ?? item.message);
-      return message ? this.queueAgentMessage(message) : [];
+      return message ? this.queueAgentMessage(message, item.phase, stringValue(item.id)) : [];
     }
     if (item.type === 'file_change') {
       return this.translateFileChange(item);
@@ -190,7 +191,7 @@ export class CodexJsonlTranslator {
   private translateAgentMessage(raw: Record<string, unknown>): AgentEvent[] {
     const message = stringValue(raw.message ?? raw.text);
     if (!message) return [];
-    return this.queueAgentMessage(message);
+    return this.queueAgentMessage(message, raw.phase, stringValue(raw.id));
   }
 
   private translateTurnCompleted(raw: Record<string, unknown>): AgentEvent[] {
@@ -216,7 +217,14 @@ export class CodexJsonlTranslator {
     return events;
   }
 
-  private queueAgentMessage(message: string): AgentEvent[] {
+  private queueAgentMessage(message: string, phase?: unknown, id?: string): AgentEvent[] {
+    // Explicit commentary is progress, not a candidate final answer. Do not wait
+    // for another tool/message (which may take minutes) before forwarding it.
+    if (phase === 'commentary') {
+      if (id && id === this.lastCommentaryId) return [];
+      this.lastCommentaryId = id;
+      return this.prependPendingText([{ type: 'text', delta: `${message}\n\n` }]);
+    }
     // Codex announces the same message in more than one shape across versions
     // (a raw `agent_message` event and a completed `agent_message` item). A
     // build that emits both would otherwise stream the first copy as progress

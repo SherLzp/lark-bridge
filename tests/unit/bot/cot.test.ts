@@ -1,9 +1,85 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { consumeCotEvents, CotClient, CotPublisher, cotBriefToolTitle, finalAnswerOnlyState } from '../../../src/bot/cot.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
 import type { RunState } from '../../../src/card/run-state.js';
 
 describe('COT event mapping', () => {
+  it.each(['done', 'error', 'throw'] as const)('reports actual activity and silence, cleaning up on %s', async terminal => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-14T12:00:00Z'));
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'live-status', scope: 'oc_chat', inputPreview: 'run' });
+    const events: AgentEvent[] = [{ type: 'tool_use', id: 'tool', name: 'Read', input: { secret: 'hidden' } }];
+    let release!: () => void;
+    let fail = false;
+    async function* stream(): AsyncIterable<AgentEvent> {
+      while (true) {
+        while (events.length) yield events.shift()!;
+        if (fail) throw new Error('stream lost');
+        await new Promise<void>(resolve => { release = resolve; });
+      }
+    }
+    try {
+      await publisher.start();
+      const task = consumeCotEvents(stream(), publisher, { detail: 'brief', showTools: false });
+      await vi.advanceTimersByTimeAsync(121_000);
+      const steps = () => client.events.filter(e => e.event_type === 'STEP_STARTED')
+        .map(e => JSON.parse(e.content).stepName).join('\n');
+      expect(steps()).toContain('暂无新进展');
+      expect(steps()).toContain('12:00:00 UTC');
+      expect(steps()).toContain('工具调用开始');
+      events.push({ type: 'tool_result', id: 'tool', output: 'sensitive output', isError: false });
+      release();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(steps().split('\n').at(-1)).toContain('工具返回');
+      expect(steps().split('\n').at(-1)).toContain('12:02:01 UTC');
+      expect(steps().split('\n').at(-1)).not.toContain('暂无新进展');
+      expect(JSON.stringify(client.events)).not.toContain('sensitive output');
+      if (terminal === 'throw') fail = true;
+      else events.push(terminal === 'done' ? { type: 'done', terminationReason: 'normal' }
+        : { type: 'error', message: 'failed', terminationReason: 'failed' });
+      release();
+      await task;
+      const count = client.events.length;
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(client.events).toHaveLength(count);
+      expect(client.completed).toEqual([terminal === 'done' ? 'done' : 'error']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('also reports a failed completion, rather than silently leaving the spinner active', async () => {
+    const client = new FakeCotClient();
+    client.complete = async () => { throw new Error('completion unavailable'); };
+    const onDegraded = vi.fn();
+    const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'finish-failure', scope: 'oc_chat', inputPreview: 'run', onDegraded });
+    await publisher.start();
+    await consumeCotEvents(iterate([{ type: 'done', terminationReason: 'normal' }]),
+      publisher, { detail: 'brief' });
+    expect(onDegraded).toHaveBeenCalledWith('completion unavailable');
+    expect(publisher.disabled).toBe(true);
+  });
+
+  it('reports a COT sync failure before the agent finishes', async () => {
+    vi.useFakeTimers();
+    const client = new FakeCotClient();
+    client.failUpdate = new Error('sync unavailable');
+    const onDegraded = vi.fn();
+    const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'failure', scope: 'oc_chat', inputPreview: 'run', onDegraded });
+    try {
+      await publisher.start();
+      await vi.advanceTimersByTimeAsync(601);
+      expect(onDegraded).toHaveBeenCalledTimes(1);
+      expect(onDegraded).toHaveBeenCalledWith('sync unavailable');
+      expect(client.completed).toEqual([]);
+      await publisher.finish('done');
+      expect(onDegraded).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('publishes assistant progress text and brief tool summaries', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({
