@@ -42,6 +42,49 @@ describe('COT event mapping', () => {
     expect(client.completed).toEqual(['done']);
   });
 
+  it.each(['brief', 'detailed'] as const)('preserves progress boundaries in %s mode', async (detail) => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'boundaries', scope: 'oc_chat', inputPreview: 'check',
+    });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'text', delta: '开始核对。' },
+      { type: 'thinking', blockId: 'item-1:0', delta: '**Reading' },
+      { type: 'thinking', blockId: 'item-1:0', delta: ' source**' },
+      { type: 'thinking', blockId: 'item-1:1', delta: '**Checking state**' },
+      { type: 'thinking', blockId: 'item-2:0', delta: '**Reviewing changes**' },
+      { type: 'tool_use', id: 'tool', name: 'Read', input: {} },
+      { type: 'tool_result', id: 'tool', output: 'ok', isError: false },
+      { type: 'thinking', delta: 'Legacy summary' },
+      { type: 'text', delta: '核对完成。' },
+      { type: 'thinking', delta: 'Another legacy summary' },
+      { type: 'final_text', content: '最终结果。' },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail, showTools: false });
+
+    const contents = (type: string) => client.events.filter(e => e.event_type === type)
+      .map(e => JSON.parse(e.content));
+    expect(contents('TEXT_MESSAGE_CONTENT').map(e => e.delta)).toEqual(['开始核对。', '核对完成。']);
+    expect(new Set(contents('TEXT_MESSAGE_START').map(e => e.messageId)).size).toBe(2);
+    const starts = contents('REASONING_MESSAGE_START').map(e => e.messageId);
+    if (detail === 'brief') {
+      expect(starts).toEqual([]);
+      expect(contents('REASONING_MESSAGE_CONTENT')).toEqual([]);
+    } else {
+      expect(starts).toHaveLength(5);
+      expect(new Set(starts).size).toBe(5);
+      expect(contents('REASONING_MESSAGE_END').map(e => e.messageId)).toEqual(starts);
+      const rendered = starts.map(id => contents('REASONING_MESSAGE_CONTENT')
+        .filter(e => e.messageId === id).map(e => e.delta).join(''));
+      expect(rendered).toEqual(['**Reading source**', '**Checking state**', '**Reviewing changes**',
+        'Legacy summary', 'Another legacy summary']);
+    }
+    expect(contents('TOOL_CALL_START')).toEqual([]);
+    expect(client.completed).toEqual(['done']);
+  });
+
   it('includes tool args and output only in detailed mode', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({

@@ -20,7 +20,7 @@ export type Terminal = 'running' | 'done' | 'interrupted' | 'error' | 'idle_time
 export interface RunState {
   blocks: Block[];
   finalText?: string;
-  reasoning: { content: string; active: boolean };
+  reasoning: { content: string; active: boolean; blockId?: string };
   footer: FooterStatus;
   terminal: Terminal;
   errorMsg?: string;
@@ -67,9 +67,15 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
       return { ...state, finalText: evt.content };
 
     case 'thinking': {
+      const separator = state.reasoning.content
+        && (!state.reasoning.active || state.reasoning.blockId !== evt.blockId) ? '\n\n' : '';
       return {
         ...state,
-        reasoning: { content: state.reasoning.content + evt.delta, active: true },
+        reasoning: {
+          content: state.reasoning.content + separator + evt.delta,
+          active: true,
+          ...(evt.blockId !== undefined ? { blockId: evt.blockId } : {}),
+        },
         footer: 'thinking',
       };
     }

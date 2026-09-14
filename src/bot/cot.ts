@@ -277,7 +277,9 @@ export async function consumeCotEvents(
   let textMessageIndex = 0;
   let textMessageId: string | undefined;
   const toolBrief = new Map<string, { name: string; input: unknown }>();
-  const reasoningMessageId = `reasoning-${publisher.runId}`;
+  let reasoningMessageId: string | undefined;
+  let reasoningMessageIndex = 0;
+  let reasoningBlockId: string | undefined;
   const finalStepId = `step-process-${publisher.runId}`;
 
   try {
@@ -285,8 +287,12 @@ export async function consumeCotEvents(
       if (evt.type === 'system' || evt.type === 'usage') continue;
       if (evt.type === 'thinking') {
         closeTextIfNeeded();
+        if (opts.detail !== 'detailed') continue;
+        if (reasoningOpen && evt.blockId !== reasoningBlockId) closeReasoningIfNeeded();
         if (!reasoningOpen) {
           reasoningOpen = true;
+          reasoningBlockId = evt.blockId;
+          reasoningMessageId = `reasoning-${publisher.runId}-${++reasoningMessageIndex}`;
           publisher.enqueue('REASONING_START', { messageId: reasoningMessageId });
           publisher.enqueue('REASONING_MESSAGE_START', {
             messageId: reasoningMessageId,
@@ -346,7 +352,7 @@ export async function consumeCotEvents(
           textStepOpen = true;
           publisher.enqueue('STEP_STARTED', {
             stepId: finalStepId,
-            stepName: '输出过程',
+            stepName: '执行进度',
           });
         }
         if (!textMessageOpen) {
@@ -367,7 +373,7 @@ export async function consumeCotEvents(
         if (textStepOpen) {
           publisher.enqueue('STEP_FINISHED', {
             stepId: finalStepId,
-            stepName: '输出过程',
+            stepName: '执行进度',
           });
         }
         if (evt.type === 'error') {

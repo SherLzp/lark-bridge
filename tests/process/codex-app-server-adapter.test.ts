@@ -119,7 +119,14 @@ describe('CodexAppServerAdapter', () => {
     expect(events).toContainEqual({
       type: 'thinking',
       delta: 'I will verify the current behavior before changing it.',
+      blockId: JSON.stringify(['turn-1', 'reasoning-1', 0]),
     });
+    expect(events.filter(e => e.type === 'thinking').map(e => e.blockId)).toEqual([
+      JSON.stringify(['turn-1', 'reasoning-1', 0]),
+      JSON.stringify(['turn-1', 'reasoning-1', 0]),
+      JSON.stringify(['turn-1', 'reasoning-1', 1]),
+      JSON.stringify(['turn-1', 'reasoning-2', 0]),
+    ]);
     expect(events).toContainEqual({ type: 'final_text', content: 'done' });
     expect(events.at(-1)).toEqual({
       type: 'done',
@@ -200,6 +207,9 @@ rl.on('line', (line) => {
     }
     if (!${goal}) send({ id: message.id, result: { turnId: 'turn-1' } });
     send({ method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-1', summaryIndex: 0, delta: 'I will verify the current behavior before changing it.' } });
+    for (const [itemId, summaryIndex, delta] of [['reasoning-1', 0, ' More.'], ['reasoning-1', 1, 'Next paragraph'], ['reasoning-2', 0, 'Next item']]) {
+      send({ method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thread-1', turnId: 'turn-1', itemId, summaryIndex, delta } });
+    }
     send({ method: 'item/started', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', status: 'inProgress' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', aggregatedOutput: '/repo\\n', exitCode: 0, status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'patch-1', type: 'fileChange', changes: [{ path: 'src/a.ts', kind: 'update' }], status: 'completed' } } });

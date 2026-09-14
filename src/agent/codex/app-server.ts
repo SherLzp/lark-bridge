@@ -356,7 +356,13 @@ class CodexAppServerRun implements AgentRun {
     }
     if (method === 'item/reasoning/summaryTextDelta') {
       const delta = stringValue(params.delta);
-      if (delta) this.publish([{ type: 'thinking', delta }]);
+      const itemId = stringValue(params.itemId);
+      if (delta) this.publish([{
+        type: 'thinking',
+        delta,
+        // Keep item/paragraph identity: deltas within a paragraph are not separate messages.
+        ...(itemId ? { blockId: JSON.stringify([turnId ?? this.turnId, itemId, params.summaryIndex ?? 0]) } : {}),
+      }]);
       return;
     }
     if (method === 'turn/completed') {

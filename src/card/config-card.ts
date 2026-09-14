@@ -211,8 +211,8 @@ export function configFormCard(opts: ConfigFormOpts): object {
               content:
                 '\n**COT 过程消息**\n' +
                 '_关闭:只发送最终回复_\n' +
-                '_简略:展示 agent 过程文本和工具摘要_\n' +
-                '_详细:额外展示工具参数和输出摘要_',
+                '_简略:进度说明和可选工具摘要，不展示思考摘要_\n' +
+                '_详细:额外展示分段思考摘要、工具参数和输出摘要_',
             },
             {
               tag: 'select_static',

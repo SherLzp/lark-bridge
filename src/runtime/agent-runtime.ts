@@ -56,12 +56,7 @@ export function createRuntimeAgent(
             ignoreRules: codex.ignoreRules !== false,
           }
         : {
-            reasoningSummary:
-              cotMessages === 'detailed'
-                ? 'detailed'
-                : cotMessages === 'brief'
-                  ? 'concise'
-                  : 'none',
+            reasoningSummary: cotMessages === 'detailed' ? 'detailed' : 'none',
           }),
       sandbox: profileConfig.sandbox.defaultMode,
       larkChannel,
