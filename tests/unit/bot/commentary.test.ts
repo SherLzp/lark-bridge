@@ -6,7 +6,7 @@ import type { AgentEvent } from '../../../src/agent/types';
 
 async function* events(): AsyncIterable<AgentEvent> {
   yield { type: 'thinking', delta: 'private summary' };
-  yield { type: 'text', delta: 'Please confirm this step.', progressId: 'progress-1' };
+  yield { type: 'text', delta: 'Please confirm this step.\n\n', progressId: 'progress-1' };
   yield { type: 'text', delta: 'ordinary stream' };
   yield { type: 'done', terminationReason: 'interrupted' };
 }
@@ -25,6 +25,7 @@ describe('independent commentary delivery', () => {
     expect(sent).toHaveLength(0);
     const progress = (await iterator.next()).value;
     expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0]!).text).toBe('Please confirm this step.');
     expect(progress.delivered).toBe(true);
     state = reduce(state, progress);
     state = reduce(state, (await iterator.next()).value);

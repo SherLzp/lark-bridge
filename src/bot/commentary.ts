@@ -18,7 +18,10 @@ export async function* forwardCommentary(
       yield evt;
       continue;
     }
-    const characters = Array.from(maskEmails(evt.delta));
+    // The translator ends each message with a blank-line separator so that the
+    // final/interruption backlog reads as separate paragraphs. A standalone
+    // reply is its own message, so it must not carry those trailing newlines.
+    const characters = Array.from(maskEmails(evt.delta).replace(/\n+$/, ''));
     let offset = 0;
     try {
       // Unicode-safe chunks stay well below the provider's serialized byte limit.
