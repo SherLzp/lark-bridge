@@ -125,7 +125,8 @@ describe('IM run flow', () => {
       return h.agent.runOptions[0];
     };
 
-    expect(await run('chat-ds')).toMatchObject({
+    const bound = await run('chat-ds');
+    expect(bound).toMatchObject({
       model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
     });
     const unbound = await run('chat-other');

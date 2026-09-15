@@ -89,10 +89,14 @@ export function modelLabel(agentKind: AgentKind, value: string | undefined): str
   return supportedModels(agentKind).find((m) => m.value === normalized)?.label ?? normalized;
 }
 
+export interface ModelRoute {
+  model?: string;
+  modelProvider?: string;
+  reasoningEffort?: string;
+}
+
 /** An explicit route must never silently fall back to the subscription provider. */
-export function resolveRunModel(agentKind: AgentKind, preferences: AppPreferences, chatId?: string): {
-  model?: string; modelProvider?: string; reasoningEffort?: string;
-} {
+export function resolveRunModel(agentKind: AgentKind, preferences: AppPreferences, chatId?: string): ModelRoute {
   const route = chatId ? preferences.chatModelOverrides?.[chatId] : undefined;
   if (!route) return { model: resolveModelArg(agentKind, preferences.model) };
   if (agentKind !== 'codex' || !route.model?.trim() || !route.modelProvider?.trim()
@@ -101,4 +105,22 @@ export function resolveRunModel(agentKind: AgentKind, preferences: AppPreference
   }
   return { model: route.model, modelProvider: route.modelProvider,
     ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) };
+}
+
+/**
+ * Prompt note telling the agent which model actually serves this conversation.
+ * A routed chat reads its own config file, which only describes the account
+ * default, so without this the agent reports the subscription model it is not
+ * running on. Also used on a user-driven model switch.
+ */
+export function modelRouteNotice(
+  route: ModelRoute,
+  modelSwitched: boolean,
+  defaultLabel: string,
+): string | undefined {
+  if (!modelSwitched && !route.modelProvider) return undefined;
+  return (modelSwitched
+    ? `用户刚把本会话使用的模型切换为「${route.model ?? defaultLabel}」。`
+    : `本会话由运营配置固定路由到「${route.model}」(${route.modelProvider})。`) +
+    '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。';
 }

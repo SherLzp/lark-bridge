@@ -3,6 +3,7 @@ import {
   DEFAULT_MODEL,
   isDefaultModel,
   modelLabel,
+  modelRouteNotice,
   normalizeModelSelection,
   resolveModelArg,
   resolveRunModel,
@@ -57,5 +58,13 @@ describe('per-chat provider isolation', () => {
     expect(resolveRunModel('codex', preferences, 'oc_other')).toEqual({ model: 'o3' });
     expect(() => resolveRunModel('claude', preferences, 'oc_ds')).toThrow();
     expect(() => resolveRunModel('codex', { chatModelOverrides: { oc_bad: { model: 'x', modelProvider: '' } } }, 'oc_bad')).toThrow();
+  });
+
+  it('states the active route so a routed chat does not echo the subscription model', () => {
+    const route = { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max' };
+    expect(modelRouteNotice(route, false, '跟随默认（不指定）')).toContain('deepseek-flash');
+    expect(modelRouteNotice(route, false, '跟随默认（不指定）')).toContain('deepseek_native');
+    expect(modelRouteNotice({ model: 'o3' }, true, '跟随默认（不指定）')).toContain('o3');
+    expect(modelRouteNotice({ model: 'o3' }, false, '跟随默认（不指定）')).toBeUndefined();
   });
 });
