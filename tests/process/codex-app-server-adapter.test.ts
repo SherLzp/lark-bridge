@@ -128,7 +128,13 @@ describe('CodexAppServerAdapter', () => {
       JSON.stringify(['turn-1', 'reasoning-1', 0]),
       JSON.stringify(['turn-1', 'reasoning-1', 1]),
       JSON.stringify(['turn-1', 'reasoning-2', 0]),
+      JSON.stringify(['turn-1', 'reasoning-3', 0]),
     ]);
+    expect(events.filter(e => e.type === 'thinking').at(-1)).toEqual({
+      type: 'thinking',
+      delta: 'Raw reasoning from a provider without summaries.',
+      blockId: JSON.stringify(['turn-1', 'reasoning-3', 0]),
+    });
     expect(events).toContainEqual({ type: 'final_text', content: 'done' });
     expect(events.at(-1)).toEqual({
       type: 'done',
@@ -218,6 +224,7 @@ rl.on('line', (line) => {
     for (const [itemId, summaryIndex, delta] of [['reasoning-1', 0, ' More.'], ['reasoning-1', 1, 'Next paragraph'], ['reasoning-2', 0, 'Next item']]) {
       send({ method: 'item/reasoning/summaryTextDelta', params: { threadId: 'thread-1', turnId: 'turn-1', itemId, summaryIndex, delta } });
     }
+    send({ method: 'item/reasoning/textDelta', params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'reasoning-3', contentIndex: 0, delta: 'Raw reasoning from a provider without summaries.' } });
     send({ method: 'item/started', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', status: 'inProgress' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', aggregatedOutput: '/repo\\n', exitCode: 0, status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'patch-1', type: 'fileChange', changes: [{ path: 'src/a.ts', kind: 'update' }], status: 'completed' } } });

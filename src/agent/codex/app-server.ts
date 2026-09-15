@@ -375,14 +375,20 @@ class CodexAppServerRun implements AgentRun {
       }
       return;
     }
-    if (method === 'item/reasoning/summaryTextDelta') {
+    // OpenAI models stream reasoning summaries; providers without summaries
+    // (e.g. DeepSeek) stream the raw reasoning text on the parallel channel.
+    // Both are the same private thinking stream, so treat them identically.
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       const delta = stringValue(params.delta);
       const itemId = stringValue(params.itemId);
+      const partIndex = method === 'item/reasoning/summaryTextDelta'
+        ? params.summaryIndex ?? 0
+        : params.contentIndex ?? 0;
       if (delta) this.publish([{
         type: 'thinking',
         delta,
         // Keep item/paragraph identity: deltas within a paragraph are not separate messages.
-        ...(itemId ? { blockId: JSON.stringify([turnId ?? this.turnId, itemId, params.summaryIndex ?? 0]) } : {}),
+        ...(itemId ? { blockId: JSON.stringify([turnId ?? this.turnId, itemId, partIndex]) } : {}),
       }]);
       return;
     }
