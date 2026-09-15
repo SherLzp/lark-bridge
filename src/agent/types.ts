@@ -5,7 +5,7 @@ export type { ClaudePermissionMode } from '../config/permissions';
 
 export type AgentEvent =
   | { type: 'system'; sessionId?: string; threadId?: string; cwd?: string; model?: string }
-  | { type: 'text'; delta: string }
+  | { type: 'text'; delta: string; progressId?: string; delivered?: boolean }
   | { type: 'final_text'; content: string }
   | { type: 'thinking'; delta: string; blockId?: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }

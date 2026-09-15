@@ -1,3 +1,4 @@
+import { forwardCommentary } from './commentary';
 import { ProgressRecovery } from './progress-recovery';
 import type {
   LarkChannel,
@@ -1028,7 +1029,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const { execution, cwdRealpath: cwd } = flow;
   activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
   const handle = execution.handle;
-  const eventStream = execution.subscribe();
+  const eventStream = forwardCommentary(
+    execution.subscribe(), cotClient, execution.runId, sendOpts.replyTo, sendOpts.replyInThread,
+  );
   if (flow.resumeFrom) {
     log.info('session', 'resume', { sessionId: flow.resumeFrom, cwd });
   } else {

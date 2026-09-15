@@ -14,6 +14,7 @@ export class CodexJsonlTranslator {
   private lastNonTerminalError: string | undefined;
   private pendingAgentMessage: string | undefined;
   private lastCommentaryId: string | undefined;
+  private commentaryIndex = 0;
   private readonly startedItems = new Set<string>();
   private drift: ProtocolDriftState = {
     unknownEvents: 0,
@@ -223,7 +224,7 @@ export class CodexJsonlTranslator {
     if (phase === 'commentary') {
       if (id && id === this.lastCommentaryId) return [];
       this.lastCommentaryId = id;
-      return this.prependPendingText([{ type: 'text', delta: `${message}\n\n` }]);
+      return this.prependPendingText([{ type: 'text', delta: `${message}\n\n`, progressId: id ?? `commentary-${++this.commentaryIndex}` }]);
     }
     // Codex announces the same message in more than one shape across versions
     // (a raw `agent_message` event and a completed `agent_message` item). A

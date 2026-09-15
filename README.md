@@ -174,6 +174,8 @@ When COT is enabled, the bridge splits the process view and final answer into tw
 
 For long runs, COT records elapsed time and the latest observed execution event (UTC) every 60 seconds. After 120 seconds without an execution event it reports no new progress, without interrupting the agent. Timer refreshes are not execution activity or verified business progress. A failed COT update automatically switches to one editable text progress message at the original reply target. Creation uses a stable UUID; updates replace the whole snapshot rather than replaying ambiguously delivered COT deltas. Transport failure gets at most four attempts (1/3/10-second retry delays); explicit permission/validation rejection is not retried. Exhaustion stops recovery attempts but does not block the independent final reply. The old COT view remains stale; the recovery message shows only the latest observed state and progress excerpt, not reconstructed history. Explicit Codex commentary is forwarded without waiting for the next tool call.
 
+Explicit Codex commentary is sent immediately as an independent reply in the original chat/thread, regardless of COT health. Stable UUIDs make bounded retries safe. Only receipted chunks are excluded from the final/interruption backlog; unconfirmed chunks remain available there. Reasoning summaries and legacy text without an explicit phase are not routed through this independent output.
+
 ## lark-cli identity policy
 
 Each profile uses a profile-local lark-cli directory at `~/.lark-channel/profiles/<profile>/lark-cli`. The agent process receives `LARKSUITE_CLI_CONFIG_DIR` for that directory, so personal authorization in one profile is not shared with another profile.

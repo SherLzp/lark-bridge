@@ -115,7 +115,7 @@ describe('CodexAppServerAdapter', () => {
       name: 'FileChange',
       input: { changes: [{ path: 'src/a.ts', kind: 'update' }] },
     });
-    expect(events).toContainEqual({ type: 'text', delta: 'working on the steer\n\n' });
+    expect(events).toContainEqual({ type: 'text', delta: 'working on the steer\n\n', progressId: 'message-1' });
     expect(events).toContainEqual({
       type: 'thinking',
       delta: 'I will verify the current behavior before changing it.',

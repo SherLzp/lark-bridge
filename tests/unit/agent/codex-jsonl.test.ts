@@ -6,7 +6,7 @@ describe('Codex JSONL translator', () => {
     const t = new CodexJsonlTranslator();
     const item = { id: 'progress-1', type: 'agent_message', phase: 'commentary', text: 'Still checking.' };
     expect(t.translate({ type: 'item.completed', item })).toEqual([
-      { type: 'text', delta: 'Still checking.\n\n' },
+      { type: 'text', delta: 'Still checking.\n\n', progressId: 'progress-1' },
     ]);
     expect(t.translate({ type: 'item.completed', item })).toEqual([]);
     expect(t.translate({ type: 'turn.completed' })).toEqual([
