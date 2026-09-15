@@ -10,6 +10,13 @@ const ENDPOINTS: Record<TenantBrand, string> = {
 };
 
 const COT_UPDATE_THROTTLE_MS = 600;
+/**
+ * Lark rejects a message_cot update carrying more than 50 events with
+ * `99992402 field validation failed`, and a rejected batch disables the bubble
+ * for the rest of the run. Token-level reasoning streams (DeepSeek emits tens
+ * of deltas per second) reach that cap inside one throttle window.
+ */
+const COT_EVENTS_PER_CALL = 40;
 const COT_EVENT_CONTENT_MAX_BYTES = 900;
 const COT_EVENT_TEXT_MAX_BYTES = 700;
 const COT_BOUNDED_TEXT_FIELDS = new Set(['query', 'delta', 'title', 'content', 'message']);
@@ -64,10 +71,14 @@ export class CotClient {
         ...(init.headers ?? {}),
       },
     });
-    if (!resp.ok) throw Object.assign(new Error(`COT HTTP ${resp.status}`), {
-      retryable: resp.status === 429 || resp.status >= 500,
-    });
     const text = await resp.text();
+    if (!resp.ok) {
+      // The body carries the server's own code/msg; without it a rejected
+      // batch is an opaque "HTTP 400" that cannot be diagnosed from logs.
+      throw Object.assign(new Error(`COT HTTP ${resp.status}${cotFailureDetail(text)}`), {
+        retryable: resp.status === 429 || resp.status >= 500,
+      });
+    }
     if (!text) return {};
     const data = JSON.parse(text) as { code?: number; msg?: string; data?: Record<string, unknown> } & Record<string, unknown>;
     if (data.code !== undefined && data.code !== 0) {
@@ -251,7 +262,12 @@ export class CotPublisher {
     }
     const events = this.buffer.splice(0);
     if (events.length === 0) return;
-    this.flushing = this.client.update(this.ref, events)
+    const ref = this.ref;
+    this.flushing = (async () => {
+      for (let sent = 0; sent < events.length; sent += COT_EVENTS_PER_CALL) {
+        await this.client.update(ref, events.slice(sent, sent + COT_EVENTS_PER_CALL));
+      }
+    })()
       .catch((err) => {
         this.disabled = true;
         this.degradedReason = cotErrorReason(err);
@@ -518,6 +534,20 @@ function truncateUtf8(value: string, maxBytes: number): string {
     bytes += size;
   }
   return result + suffix;
+}
+
+function cotFailureDetail(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { code?: number; msg?: string; message?: string };
+    const detail = [
+      parsed.code !== undefined ? `code=${parsed.code}` : undefined,
+      parsed.msg ?? parsed.message,
+    ].filter(Boolean).join(' ');
+    return detail ? ` (${detail.slice(0, 200)})` : '';
+  } catch {
+    const trimmed = body.trim().slice(0, 200);
+    return trimmed ? ` (${trimmed})` : '';
+  }
 }
 
 function stringValue(value: unknown): string | undefined {

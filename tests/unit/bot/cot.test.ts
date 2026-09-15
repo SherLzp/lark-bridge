@@ -413,10 +413,52 @@ describe('COT event mapping', () => {
     expect(publisher.degradedReason).toBe('field validation failed');
     expect(client.completed).toEqual([]);
   });
+
+  it('splits a burst into calls the CoT API accepts and keeps every event', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-burst',
+      scope: 'oc_chat',
+      inputPreview: 'run',
+    });
+    await publisher.start();
+    for (let i = 0; i < 90; i++) {
+      publisher.enqueue('REASONING_MESSAGE_CONTENT', { messageId: 'reasoning-1', delta: 'x' });
+    }
+    await publisher.finish('done');
+
+    // start() emits RUN_STARTED + STEP_STARTED, so the burst is 92 events.
+    expect(client.events).toHaveLength(92);
+    expect(client.updateCalls.every((count) => count <= 40)).toBe(true);
+    expect(client.updateCalls.length).toBeGreaterThan(1);
+    expect(publisher.disabled).toBe(false);
+  });
+
+  it('keeps the server error detail when a CoT call is rejected', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ code: 0, tenant_access_token: 'token', expire: 7200 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ code: 99992402, msg: 'field validation failed' }), { status: 400 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const client = new CotClient({ tenant: 'lark', appId: 'cli_test', appSecret: 'secret' });
+      await expect(client.update(
+        { cotId: 'cot-1', messageId: 'om-1' },
+        [{ event_type: 'STEP_STARTED', content: '{}', timestamp: 1 }],
+      )).rejects.toThrow('COT HTTP 400 (code=99992402 field validation failed)');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 class FakeCotClient {
   events: Array<{ event_type: string; content: string; timestamp: number }> = [];
+  updateCalls: number[] = [];
   completed: string[] = [];
   createCalls: Array<{ chatId: string; originMessageId?: string }> = [];
   failUpdate: Error | undefined;
@@ -432,6 +474,7 @@ class FakeCotClient {
 
   async update(_ref: unknown, events: readonly { event_type: string; content: string; timestamp: number }[]): Promise<void> {
     if (this.failUpdate) throw this.failUpdate;
+    this.updateCalls.push(events.length);
     if (
       this.maxContentBytes &&
       events.some((event) => Buffer.byteLength(event.content, 'utf8') > this.maxContentBytes!)
