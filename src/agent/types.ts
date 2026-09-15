@@ -37,6 +37,7 @@ export interface AgentRunOptions {
   model?: string;
   modelProvider?: string;
   reasoningEffort?: string;
+  modelCatalog?: string;
   images?: readonly string[];
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;

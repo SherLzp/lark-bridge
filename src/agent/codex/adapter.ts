@@ -103,6 +103,7 @@ export class CodexAdapter implements AgentAdapter {
       model: opts.model,
       modelProvider: opts.modelProvider,
       reasoningEffort: opts.reasoningEffort,
+      modelCatalog: opts.modelCatalog,
     });
     const envOverrides: NodeJS.ProcessEnv = buildLarkChannelEnv(this.larkChannel);
     if (this.codexHome) {

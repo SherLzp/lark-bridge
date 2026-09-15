@@ -23,6 +23,7 @@ export interface SubmitRunInput {
   model?: string;
   modelProvider?: string;
   reasoningEffort?: string;
+  modelCatalog?: string;
   images?: readonly string[];
   stopGraceMs?: number;
   nowait?: boolean;
@@ -104,6 +105,7 @@ export class RunExecutor {
       model: input.model,
       modelProvider: input.modelProvider,
       reasoningEffort: input.reasoningEffort,
+      modelCatalog: input.modelCatalog,
       images: input.images,
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,

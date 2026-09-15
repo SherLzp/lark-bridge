@@ -112,7 +112,16 @@ class CodexAppServerRun implements AgentRun {
   ) {
     this.runId = options.runId;
     this.events = this.queue;
-    this.child = spawnProcess(adapter.binary, ['app-server', '--stdio'], {
+    this.child = spawnProcess(adapter.binary, [
+      'app-server',
+      '--stdio',
+      // Codex resolves model metadata (context window, compaction budget) from
+      // its catalog; an unknown slug silently falls back to 272k/95%, which then
+      // compacts long threads against the previous model.
+      ...(options.modelCatalog
+        ? ['-c', `model_catalog_json=${JSON.stringify(options.modelCatalog)}`]
+        : []),
+    ], {
       cwd: options.cwd,
       env: mergeProcessEnv(process.env, this.processEnv()),
       stdio: ['pipe', 'pipe', 'pipe'],

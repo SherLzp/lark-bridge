@@ -91,6 +91,7 @@ describe('CodexAppServerAdapter', () => {
     }).run({
       runId: 'run-1',
       model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
+      modelCatalog: '/home/sher/.codex/models.json',
       prompt: 'initial request',
       cwd: fake.dir,
       sandbox: 'danger-full-access',
@@ -146,6 +147,8 @@ describe('CodexAppServerAdapter', () => {
     expect(record.requests.find(r => r.method === 'turn/start')?.params?.effort).toBe('max');
     expect(record.argv).toContain('app-server');
     expect(record.argv).toContain('--stdio');
+    // Without the catalog Codex treats the routed slug as an unknown model.
+    expect(record.argv).toContain('model_catalog_json="/home/sher/.codex/models.json"');
     expect(record.requests.map((request) => request.method)).toContain('turn/steer');
     const initialInput = record.requests.find(
       (request) => request.method === 'turn/start',

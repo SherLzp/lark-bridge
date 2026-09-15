@@ -11,6 +11,7 @@ export interface BuildCodexArgsInput {
   model?: string;
   modelProvider?: string;
   reasoningEffort?: string;
+  modelCatalog?: string;
 }
 
 export function buildCodexArgs(input: BuildCodexArgsInput): string[] {
@@ -28,6 +29,7 @@ export function buildCodexArgs(input: BuildCodexArgsInput): string[] {
     ...(input.model ? ['--model', input.model] : []),
     ...(input.modelProvider ? ['-c', `model_provider=${JSON.stringify(input.modelProvider)}`] : []),
     ...(input.reasoningEffort ? ['-c', `model_reasoning_effort=${JSON.stringify(input.reasoningEffort)}`] : []),
+    ...(input.modelCatalog ? ['-c', `model_catalog_json=${JSON.stringify(input.modelCatalog)}`] : []),
     '-c',
     'approval_policy="never"',
     '-c',

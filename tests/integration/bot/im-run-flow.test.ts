@@ -102,7 +102,8 @@ describe('IM run flow', () => {
 
   it('routes an operator-bound chat to its own provider and leaves other chats on the default', async () => {
     const overrides = {
-      'chat-ds': { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max' },
+      'chat-ds': { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
+        modelCatalog: '/home/sher/.codex/models.json' },
     };
     const run = async (chatId: string) => {
       const h = await createHarness({ agentKind: 'codex' });
@@ -128,12 +129,14 @@ describe('IM run flow', () => {
     const bound = await run('chat-ds');
     expect(bound).toMatchObject({
       model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
+      modelCatalog: '/home/sher/.codex/models.json',
     });
     const unbound = await run('chat-other');
     if (!unbound) throw new Error('expected the unbound chat to start a run');
     expect([unbound.model, unbound.modelProvider, unbound.reasoningEffort]).toEqual([
       undefined, undefined, undefined,
     ]);
+    expect(unbound.modelCatalog).toBeUndefined();
   });
 
 });

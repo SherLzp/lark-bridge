@@ -52,12 +52,16 @@ describe('agent model catalog', () => {
 describe('per-chat provider isolation', () => {
   it('selects only the explicitly bound chat and rejects incomplete overrides', () => {
     const preferences = { model: 'o3', chatModelOverrides: {
-      oc_ds: { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max' },
+      oc_ds: { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
+        modelCatalog: '/home/sher/.codex/models.json' },
     } };
     expect(resolveRunModel('codex', preferences, 'oc_ds')).toEqual(preferences.chatModelOverrides.oc_ds);
     expect(resolveRunModel('codex', preferences, 'oc_other')).toEqual({ model: 'o3' });
     expect(() => resolveRunModel('claude', preferences, 'oc_ds')).toThrow();
     expect(() => resolveRunModel('codex', { chatModelOverrides: { oc_bad: { model: 'x', modelProvider: '' } } }, 'oc_bad')).toThrow();
+    expect(() => resolveRunModel('codex', { chatModelOverrides: {
+      oc_bad: { model: 'x', modelProvider: 'p', modelCatalog: ' ' },
+    } }, 'oc_bad')).toThrow();
   });
 
   it('states the active route so a routed chat does not echo the subscription model', () => {

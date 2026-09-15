@@ -93,6 +93,7 @@ export interface ModelRoute {
   model?: string;
   modelProvider?: string;
   reasoningEffort?: string;
+  modelCatalog?: string;
 }
 
 /** An explicit route must never silently fall back to the subscription provider. */
@@ -100,11 +101,13 @@ export function resolveRunModel(agentKind: AgentKind, preferences: AppPreference
   const route = chatId ? preferences.chatModelOverrides?.[chatId] : undefined;
   if (!route) return { model: resolveModelArg(agentKind, preferences.model) };
   if (agentKind !== 'codex' || !route.model?.trim() || !route.modelProvider?.trim()
-    || (route.reasoningEffort !== undefined && !route.reasoningEffort.trim())) {
+    || (route.reasoningEffort !== undefined && !route.reasoningEffort.trim())
+    || (route.modelCatalog !== undefined && !route.modelCatalog.trim())) {
     throw new Error('Invalid per-chat Codex model route; refusing default-provider fallback');
   }
   return { model: route.model, modelProvider: route.modelProvider,
-    ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) };
+    ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
+    ...(route.modelCatalog ? { modelCatalog: route.modelCatalog } : {}) };
 }
 
 /**

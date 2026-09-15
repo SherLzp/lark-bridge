@@ -176,7 +176,7 @@ For long runs, COT records elapsed time and the latest observed execution event 
 
 Explicit Codex commentary is sent immediately as an independent reply in the original chat/thread, regardless of COT health. Stable UUIDs make bounded retries safe. Only receipted chunks are excluded from the final/interruption backlog; unconfirmed chunks remain available there. Reasoning summaries and legacy text without an explicit phase are not routed through this independent output.
 
-Operator-owned `preferences.chatModelOverrides[chat_id]` selects `model`, `modelProvider`, and optional `reasoningEffort` for one chat. Provider names reference existing Codex user configuration; no credentials are stored here. Other chats retain their existing selection. Invalid explicit routes or mismatched native Codex selections fail closed rather than falling back to the subscription provider.
+Operator-owned `preferences.chatModelOverrides[chat_id]` selects `model`, `modelProvider`, and optional `reasoningEffort` for one chat. Provider names reference existing Codex user configuration; no credentials are stored here. Other chats retain their existing selection. Invalid explicit routes or mismatched native Codex selections fail closed rather than falling back to the subscription provider. Optional `modelCatalog` names the Codex model catalog JSON (`model_catalog_json`) describing that model: without it Codex resolves an unknown slug to 272k/95% metadata, so a long thread looks over budget and gets compacted against the previous model, which the new provider rejects.
 
 ## lark-cli identity policy
 

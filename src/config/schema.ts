@@ -114,8 +114,18 @@ export interface AppPreferences {
    * CLI / account default applies. Default: unset.
    */
   model?: string;
-  /** Operator-owned per-chat Codex routes; provider credentials stay in Codex config. */
-  chatModelOverrides?: Record<string, { model: string; modelProvider: string; reasoningEffort?: string }>;
+  /**
+   * Operator-owned per-chat Codex routes; provider credentials stay in Codex
+   * config. `modelCatalog` points at a Codex model catalog JSON describing the
+   * routed model (context window, compaction limits): without it Codex treats
+   * an unknown slug as 272k/95% and compacts long threads it could keep.
+   */
+  chatModelOverrides?: Record<string, {
+    model: string;
+    modelProvider: string;
+    reasoningEffort?: string;
+    modelCatalog?: string;
+  }>;
   /**
    * Whether to send a separate Lark COT process message before the final
    * answer. `brief` mirrors the lightweight tool/progress visibility from
