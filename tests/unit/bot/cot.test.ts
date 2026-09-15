@@ -426,7 +426,8 @@ describe('COT event mapping', () => {
     });
     await publisher.start();
     for (let i = 0; i < 90; i++) {
-      publisher.enqueue('REASONING_MESSAGE_CONTENT', { messageId: 'reasoning-1', delta: 'x' });
+      // Distinct streams: nothing to fold, so this is purely about call size.
+      publisher.enqueue('TOOL_CALL_ARGS', { toolCallId: `call-${i}`, delta: 'x' });
     }
     await publisher.finish('done');
 
@@ -453,6 +454,35 @@ describe('COT event mapping', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('folds a token-level reasoning burst into ordered, untangled appends', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-tokens',
+      scope: 'oc_chat',
+      inputPreview: 'run',
+    });
+    await publisher.start();
+    const text = 'Migration phase (schema check; will be no-op since head is 320) then app replacement.';
+    const deltas = text.match(/.{1,4}/g) ?? [];
+    await consumeCotEvents(iterate([
+      ...deltas.map(delta => ({ type: 'thinking' as const, delta, blockId: 'reasoning-1' })),
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed' });
+
+    const content = client.events
+      .filter(event => event.event_type === 'REASONING_MESSAGE_CONTENT')
+      .map(event => JSON.parse(event.content) as { delta: string });
+    // Every character survives, in order — just fewer, larger appends.
+    expect(content.map(part => part.delta).join('')).toBe(text);
+    expect(content.length).toBeLessThan(deltas.length);
+    const stamps = client.events.map(event => event.timestamp);
+    expect([...stamps].sort((a, b) => a - b)).toEqual(stamps);
+    expect(new Set(stamps).size).toBe(stamps.length);
   });
 });
 

@@ -155,6 +155,7 @@ export class CotPublisher {
   private buffer: CotEvent[] = [];
   private flushing: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private lastTimestamp = 0;
   private readonly onDegraded?: (reason: string) => void;
 
   constructor(opts: {
@@ -214,6 +215,7 @@ export class CotPublisher {
 
   enqueue(eventType: string, content: unknown): void {
     if (this.disabled || !this.ref) return;
+    if (this.mergeIntoPending(eventType, content)) return;
     const serialized = serializeCotContent(content);
     if (!serialized) {
       log.warn('cot', 'event-skipped', { eventType, reason: 'content-too-long' });
@@ -222,9 +224,43 @@ export class CotPublisher {
     this.buffer.push({
       event_type: eventType,
       content: serialized,
-      timestamp: Date.now(),
+      timestamp: this.nextTimestamp(),
     });
     this.scheduleFlush();
+  }
+
+  /**
+   * The bubble orders events by timestamp, and a burst (token-level provider
+   * streams) shares one millisecond — ties then permute the text into
+   * fragments. Keep every stamp strictly increasing so the order is total.
+   */
+  private nextTimestamp(): number {
+    this.lastTimestamp = Math.max(Date.now(), this.lastTimestamp + 1);
+    return this.lastTimestamp;
+  }
+
+  /**
+   * Fold a consecutive delta into the previous event when it is the same
+   * stream: one append per flush beats hundreds of token-sized appends, and
+   * there is nothing to interleave between them.
+   */
+  private mergeIntoPending(eventType: string, content: unknown): boolean {
+    const last = this.buffer[this.buffer.length - 1];
+    if (!last || last.event_type !== eventType) return false;
+    const previous = parseDeltaStream(last.content);
+    const incoming = deltaStream(content);
+    if (!previous || !incoming || previous.key !== incoming.key) return false;
+    if (!incoming.delta) return false;
+    const delta = previous.delta + incoming.delta;
+    if (Buffer.byteLength(delta, 'utf8') > COT_EVENT_TEXT_MAX_BYTES) return false;
+    const serialized = serializeCotContent({ ...incoming.rest, delta });
+    if (!serialized) return false;
+    this.buffer[this.buffer.length - 1] = {
+      event_type: eventType,
+      content: serialized,
+      timestamp: this.nextTimestamp(),
+    };
+    return true;
   }
 
   async finish(reason: string): Promise<void> {
@@ -519,6 +555,28 @@ function serializeCotContent(content: unknown): string | undefined {
   return Buffer.byteLength(serialized, 'utf8') <= COT_EVENT_CONTENT_MAX_BYTES
     ? serialized
     : undefined;
+}
+
+/**
+ * A delta event plus the identity of the stream it belongs to (everything
+ * except the text itself), or undefined when this content is not foldable.
+ */
+function deltaStream(content: unknown): { key: string; rest: Record<string, unknown>; delta: string } | undefined {
+  if (!content || typeof content !== 'object') return undefined;
+  const { delta, ...rest } = content as Record<string, unknown>;
+  if (typeof delta !== 'string') return undefined;
+  const identity = Object.entries(rest).filter(([, value]) => value !== undefined);
+  if (identity.length === 0) return undefined;
+  const key = JSON.stringify(identity.sort(([a], [b]) => a.localeCompare(b)));
+  return { key, rest, delta };
+}
+
+function parseDeltaStream(serialized: string): { key: string; rest: Record<string, unknown>; delta: string } | undefined {
+  try {
+    return deltaStream(JSON.parse(serialized) as unknown);
+  } catch {
+    return undefined;
+  }
 }
 
 function truncateUtf8(value: string, maxBytes: number): string {
