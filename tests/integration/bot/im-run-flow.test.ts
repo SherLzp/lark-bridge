@@ -1,7 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { claudeCapability } from '../../../src/agent/capability';
+import { claudeCapability, codexCapability } from '../../../src/agent/capability';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { startRunFlow } from '../../../src/bot/run-flow';
 import { ProcessPool } from '../../../src/bot/process-pool';
@@ -100,9 +100,44 @@ describe('IM run flow', () => {
     expect(h.agent.runOptions[0]?.cwd).toBe(workspaceRealpath);
   });
 
+  it('routes an operator-bound chat to its own provider and leaves other chats on the default', async () => {
+    const overrides = {
+      'chat-ds': { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max' },
+    };
+    const run = async (chatId: string) => {
+      const h = await createHarness({ agentKind: 'codex' });
+      h.workspaces.setCwd(chatId, h.tmp.workspace);
+      h.profileConfig.preferences.chatModelOverrides = overrides;
+      const result = await startRunFlow({
+        scopeId: chatId,
+        scope: { source: 'im', chatId, actorId: 'ou_user' },
+        prompt: 'hello',
+        attachments: [],
+        access: { ok: true, reason: 'allowed-user' },
+        capability: codexCapability(h.profileConfig),
+        profileConfig: h.profileConfig,
+        sessions: h.sessions,
+        workspaces: h.workspaces,
+        executor: h.executor,
+        now: 1000,
+      });
+      expect(result.ok).toBe(true);
+      return h.agent.runOptions[0];
+    };
+
+    expect(await run('chat-ds')).toMatchObject({
+      model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
+    });
+    const unbound = await run('chat-other');
+    if (!unbound) throw new Error('expected the unbound chat to start a run');
+    expect([unbound.model, unbound.modelProvider, unbound.reasoningEffort]).toEqual([
+      undefined, undefined, undefined,
+    ]);
+  });
+
 });
 
-async function createHarness(options: { defaultWorkspace?: boolean } = {}): Promise<{
+async function createHarness(options: { defaultWorkspace?: boolean; agentKind?: 'claude' | 'codex' } = {}): Promise<{
   tmp: TmpProfile;
   agent: FakeAgentAdapter;
   executor: RunExecutor;
@@ -122,7 +157,8 @@ async function createHarness(options: { defaultWorkspace?: boolean } = {}): Prom
     now: () => 1000,
   });
   const profileConfig = createDefaultProfileConfig({
-    agentKind: 'claude',
+    agentKind: options.agentKind ?? 'claude',
+    ...(options.agentKind === 'codex' ? { codex: { binaryPath: '/usr/bin/codex' } } : {}),
     accounts: {
       app: {
         id: 'cli_test',

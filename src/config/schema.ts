@@ -114,6 +114,8 @@ export interface AppPreferences {
    * CLI / account default applies. Default: unset.
    */
   model?: string;
+  /** Operator-owned per-chat Codex routes; provider credentials stay in Codex config. */
+  chatModelOverrides?: Record<string, { model: string; modelProvider: string; reasoningEffort?: string }>;
   /**
    * Whether to send a separate Lark COT process message before the final
    * answer. `brief` mirrors the lightweight tool/progress visibility from

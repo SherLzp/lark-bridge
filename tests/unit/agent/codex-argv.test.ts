@@ -137,3 +137,10 @@ describe('Codex argv contract', () => {
   });
 
 });
+
+it('keeps third-party provider and effort overrides in exec argv', () => {
+  const args = buildCodexArgs({ cwd: '/repo', sandbox: 'read-only', model: 'deepseek-flash',
+    modelProvider: 'deepseek_native', reasoningEffort: 'max' });
+  expect(args).toContain('model_provider="deepseek_native"');
+  expect(args).toContain('model_reasoning_effort="max"');
+});

@@ -90,6 +90,7 @@ describe('CodexAppServerAdapter', () => {
       reasoningSummary: 'detailed',
     }).run({
       runId: 'run-1',
+      model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
       prompt: 'initial request',
       cwd: fake.dir,
       sandbox: 'danger-full-access',
@@ -139,6 +140,10 @@ describe('CodexAppServerAdapter', () => {
       argv: string[];
       requests: Array<{ method: string; params?: Record<string, unknown> }>;
     };
+    expect(record.requests.find(r => r.method === 'thread/start')?.params).toMatchObject({
+      model: 'deepseek-flash', modelProvider: 'deepseek_native', config: { model_reasoning_effort: 'max' },
+    });
+    expect(record.requests.find(r => r.method === 'turn/start')?.params?.effort).toBe('max');
     expect(record.argv).toContain('app-server');
     expect(record.argv).toContain('--stdio');
     expect(record.requests.map((request) => request.method)).toContain('turn/steer');
@@ -190,7 +195,7 @@ rl.on('line', (line) => {
   } else if (message.method === 'thread/read') {
     send({ id: message.id, result: { thread: { id: 'thread-1', turns: ${safetyBlocked ? JSON.stringify([{id:'old-turn',status:'failed',error:{message:'provider stopped this conversation',codexErrorInfo:'misalignmentPolicyViolation'}}]) : '[]'} } } });
   } else if (message.method === 'thread/start' || message.method === 'thread/resume') {
-    send({ id: message.id, result: { thread: { id: 'thread-1' } } });
+    send({ id: message.id, result: { thread: { id: 'thread-1' }, model: message.params.model, modelProvider: message.params.modelProvider, reasoningEffort: message.params.config?.model_reasoning_effort } });
   } else if (message.method === 'turn/start') {
     send({ id: message.id, result: { turn: { id: 'turn-1' } } });
     if (${safetyBlocked}) send({method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'failed',error:{message:'provider safety stop',codexErrorInfo:'misalignmentPolicyViolation'}}}});

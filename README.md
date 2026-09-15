@@ -176,6 +176,8 @@ For long runs, COT records elapsed time and the latest observed execution event 
 
 Explicit Codex commentary is sent immediately as an independent reply in the original chat/thread, regardless of COT health. Stable UUIDs make bounded retries safe. Only receipted chunks are excluded from the final/interruption backlog; unconfirmed chunks remain available there. Reasoning summaries and legacy text without an explicit phase are not routed through this independent output.
 
+Operator-owned `preferences.chatModelOverrides[chat_id]` selects `model`, `modelProvider`, and optional `reasoningEffort` for one chat. Provider names reference existing Codex user configuration; no credentials are stored here. Other chats retain their existing selection. Invalid explicit routes or mismatched native Codex selections fail closed rather than falling back to the subscription provider.
+
 ## lark-cli identity policy
 
 Each profile uses a profile-local lark-cli directory at `~/.lark-channel/profiles/<profile>/lark-cli`. The agent process receives `LARKSUITE_CLI_CONFIG_DIR` for that directory, so personal authorization in one profile is not shared with another profile.

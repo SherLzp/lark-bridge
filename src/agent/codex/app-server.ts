@@ -255,6 +255,15 @@ class CodexAppServerRun implements AgentRun {
     const thread = this.options.threadId
       ? await this.request('thread/resume', this.threadParams(this.options.threadId))
       : await this.request('thread/start', this.threadParams());
+    const selected = recordValue(thread);
+    if (this.options.modelProvider && (selected?.modelProvider !== this.options.modelProvider
+      || selected?.model !== this.options.model
+      || (this.options.reasoningEffort && selected?.reasoningEffort !== this.options.reasoningEffort))) {
+      throw new Error('Codex selected a different provider/model/effort; refusing fallback');
+    }
+    log.info('app-server', 'model-selected', {
+      model: selected?.model, modelProvider: selected?.modelProvider, reasoningEffort: selected?.reasoningEffort,
+    });
     this.threadId = requiredString(recordValue(thread)?.thread, 'thread.id', 'id');
     this.publish(
       this.translator.translate({ type: 'thread.started', thread_id: this.threadId }),
@@ -274,6 +283,7 @@ class CodexAppServerRun implements AgentRun {
         approvalPolicy: 'never',
         cwd: this.options.cwd,
         ...(this.options.model ? { model: this.options.model } : {}),
+        ...(this.options.reasoningEffort ? { effort: this.options.reasoningEffort } : {}),
         ...(this.adapter.reasoningSummary
           ? { summary: this.adapter.reasoningSummary }
           : {}),
@@ -285,6 +295,8 @@ class CodexAppServerRun implements AgentRun {
 
   private threadParams(threadId?: string): Record<string, unknown> {
     return {
+      ...(this.options.modelProvider ? { modelProvider: this.options.modelProvider } : {}),
+      ...(this.options.reasoningEffort ? { config: { model_reasoning_effort: this.options.reasoningEffort } } : {}),
       ...(threadId ? { threadId } : {}),
       cwd: this.options.cwd,
       runtimeWorkspaceRoots: [this.options.cwd],

@@ -176,6 +176,8 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 Codex 明确标记的 commentary（完整阶段进展、确认问题）会独立实时回复到原聊天／话题，不依赖 COT 面板或其恢复状态。发送使用固定 UUID 做有界重试；只有拿到消息回执后，才从最终／中断回复的积压文本中移除该段，失败时保留未确认送达的部分。思考摘要和没有明确阶段标记的旧协议文本不走这条独立出口。
 
+按群独立路由可在当前 profile 的 `preferences.chatModelOverrides[chat_id]` 配置 `model`、`modelProvider` 和可选 `reasoningEffort`。这是管理员配置；provider 名引用现有 Codex 用户配置，不保存密钥。未绑定的群保留原模型设置；显式绑定无效或原生 Codex 返回的选择不匹配时拒绝运行，不退回订阅模型。
+
 ## lark-cli 身份策略
 
 每个 profile 都使用当前 profile 的 lark-cli 目录：`~/.lark-channel/profiles/<profile>/lark-cli`。agent 子进程会收到指向这个目录的 `LARKSUITE_CLI_CONFIG_DIR`，所以一个 profile 里的个人授权不会共享给另一个 profile。

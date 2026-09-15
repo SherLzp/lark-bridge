@@ -5,6 +5,7 @@ import {
   modelLabel,
   normalizeModelSelection,
   resolveModelArg,
+  resolveRunModel,
   supportedModels,
 } from '../../../src/agent/models.js';
 
@@ -44,5 +45,17 @@ describe('agent model catalog', () => {
   it('labels a stored value using the picker option text', () => {
     expect(modelLabel('claude', 'claude-opus-4-8')).toBe('Opus 4.8（最新）');
     expect(modelLabel('claude', DEFAULT_MODEL)).toContain('跟随默认');
+  });
+});
+
+describe('per-chat provider isolation', () => {
+  it('selects only the explicitly bound chat and rejects incomplete overrides', () => {
+    const preferences = { model: 'o3', chatModelOverrides: {
+      oc_ds: { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max' },
+    } };
+    expect(resolveRunModel('codex', preferences, 'oc_ds')).toEqual(preferences.chatModelOverrides.oc_ds);
+    expect(resolveRunModel('codex', preferences, 'oc_other')).toEqual({ model: 'o3' });
+    expect(() => resolveRunModel('claude', preferences, 'oc_ds')).toThrow();
+    expect(() => resolveRunModel('codex', { chatModelOverrides: { oc_bad: { model: 'x', modelProvider: '' } } }, 'oc_bad')).toThrow();
   });
 });

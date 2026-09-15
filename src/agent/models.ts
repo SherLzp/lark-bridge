@@ -1,3 +1,4 @@
+import type { AppPreferences } from '../config/schema';
 import type { AgentKind } from '../config/profile-schema';
 
 /**
@@ -86,4 +87,18 @@ export function resolveModelArg(
 export function modelLabel(agentKind: AgentKind, value: string | undefined): string {
   const normalized = normalizeModelSelection(agentKind, value);
   return supportedModels(agentKind).find((m) => m.value === normalized)?.label ?? normalized;
+}
+
+/** An explicit route must never silently fall back to the subscription provider. */
+export function resolveRunModel(agentKind: AgentKind, preferences: AppPreferences, chatId?: string): {
+  model?: string; modelProvider?: string; reasoningEffort?: string;
+} {
+  const route = chatId ? preferences.chatModelOverrides?.[chatId] : undefined;
+  if (!route) return { model: resolveModelArg(agentKind, preferences.model) };
+  if (agentKind !== 'codex' || !route.model?.trim() || !route.modelProvider?.trim()
+    || (route.reasoningEffort !== undefined && !route.reasoningEffort.trim())) {
+    throw new Error('Invalid per-chat Codex model route; refusing default-provider fallback');
+  }
+  return { model: route.model, modelProvider: route.modelProvider,
+    ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) };
 }
