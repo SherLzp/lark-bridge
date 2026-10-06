@@ -31,6 +31,12 @@ export interface CodexAppServerAdapterOptions {
 type CodexChild = SpawnedProcessByStdio<Writable, Readable, Readable>;
 
 const REQUEST_TIMEOUT_MS = 15_000;
+const TRANSPORT_RECOVERY_DELAYS_MS = [1_000, 3_000] as const;
+const TRANSPORT_RECOVERY_INPUT = 'The previous turn was interrupted by a response transport failure. '
+  + 'Continue the already authorized user request in this same conversation. First inspect saved '
+  + 'tool results and existing work. Do not repeat completed actions; reconcile any uncertain side '
+  + 'effects before retrying them. Continue only unfinished work and return the requested final result. '
+  + 'Partial output is not proof of completion. Do not change the selected model or provider.';
 
 export class CodexAppServerAdapter implements AgentAdapter {
   readonly id = 'codex';
@@ -104,6 +110,9 @@ class CodexAppServerRun implements AgentRun {
   private stopRequested = false;
   private goalActive = false;
   private awaitingGoalTurn = false;
+  private recoveryAttempts = 0;
+  private recoveryPending = false;
+  private recoveryTimer: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly adapter: CodexAppServerAdapterOptions,
@@ -136,6 +145,7 @@ class CodexAppServerRun implements AgentRun {
     this.child.on('error', (error) => this.fail(error));
     this.exitPromise = new Promise<void>((resolve) => {
       this.child.once('close', (code, signal) => {
+        this.cancelRecovery();
         const error = new Error(`codex app-server exited: ${code ?? signal ?? 'unknown'}`);
         for (const request of this.pending.values()) {
           clearTimeout(request.timer);
@@ -146,6 +156,7 @@ class CodexAppServerRun implements AgentRun {
           this.publish(
             this.translator.finish(this.stopRequested ? 'interrupted' : 'failed'),
           );
+          this.terminal = true;
         }
         this.queue.close();
         stdout.close();
@@ -193,6 +204,7 @@ class CodexAppServerRun implements AgentRun {
   async stop(): Promise<void> {
     if (this.stopRequested) return;
     this.stopRequested = true;
+    this.cancelRecovery();
     try {
       await this.ready;
       if (!this.terminal && this.threadId && this.turnId) {
@@ -278,17 +290,18 @@ class CodexAppServerRun implements AgentRun {
       this.translator.translate({ type: 'thread.started', thread_id: this.threadId }),
     );
 
+    await this.startTurn([
+      { type: 'text', text: prefixBridgeSystemPrompt(this.options.prompt, this.botIdentity) },
+      ...(this.options.images ?? []).map((path) => ({ type: 'localImage', path })),
+    ], this.runId);
+  }
+
+  private async startTurn(input: unknown[], clientUserMessageId: string): Promise<void> {
     const turn = recordValue(
       await this.request('turn/start', {
         threadId: this.threadId,
-        clientUserMessageId: this.runId,
-        input: [
-          {
-            type: 'text',
-            text: prefixBridgeSystemPrompt(this.options.prompt, this.botIdentity),
-          },
-          ...(this.options.images ?? []).map((path) => ({ type: 'localImage', path })),
-        ],
+        clientUserMessageId,
+        input,
         approvalPolicy: 'never',
         cwd: this.options.cwd,
         ...(this.options.model ? { model: this.options.model } : {}),
@@ -299,7 +312,9 @@ class CodexAppServerRun implements AgentRun {
       }),
     )?.turn;
     const startedTurnId = requiredString(turn, 'turn.id', 'id');
-    if (!this.terminal && !this.awaitingGoalTurn) this.turnId ??= startedTurnId;
+    if (!this.terminal && !this.awaitingGoalTurn && !this.recoveryPending) {
+      this.turnId ??= startedTurnId;
+    }
   }
 
   private threadParams(threadId?: string): Record<string, unknown> {
@@ -354,13 +369,20 @@ class CodexAppServerRun implements AgentRun {
       return;
     }
     if (method === 'turn/started') {
+      this.cancelRecovery();
       if (turnId) this.turnId = turnId;
       this.awaitingGoalTurn = false;
       return;
     }
     if (turnId && this.turnId && turnId !== this.turnId) return;
-    if (method === 'error' && isCodexSafetyStop(params.error)) {
-      this.finishTurn({status:'failed',error:params.error});
+    if (method === 'error') {
+      log.warn('app-server', 'turn-error', {
+        runId: this.runId, threadId: this.threadId, turnId,
+        willRetry: params.willRetry,
+        codexErrorInfo: recordValue(params.error)?.codexErrorInfo,
+      });
+      if (isCodexSafetyStop(params.error)) this.finishTurn({status:'failed',error:params.error});
+      // willRetry belongs to Codex's native retry loop. Wait for turn/completed.
       return;
     }
     if (method === 'item/started' || method === 'item/completed') {
@@ -394,6 +416,11 @@ class CodexAppServerRun implements AgentRun {
     }
     if (method === 'turn/completed') {
       const turn = recordValue(params.turn) ?? {};
+      if (turn.status === 'failed' && isCodexTransportFailure(turn.error)) {
+        // A failed turn's draft is not a confirmed final answer.
+        this.translator.continueTurn();
+        if (this.scheduleRecovery(turn)) return;
+      }
       if (turn.status === 'completed' && this.goalActive && !this.stopRequested) {
         this.publish(this.translator.continueTurn());
         this.turnId = undefined;
@@ -405,6 +432,7 @@ class CodexAppServerRun implements AgentRun {
   }
 
   private finishTurn(turn: Record<string, unknown>): void {
+    this.cancelRecovery();
     const status = this.stopRequested ? 'interrupted' : stringValue(turn.status) ?? 'failed';
     this.terminal = true;
     if (status === 'completed') {
@@ -421,6 +449,89 @@ class CodexAppServerRun implements AgentRun {
     }
     this.queue.close();
     this.child.stdin.end();
+  }
+
+  private scheduleRecovery(turn: Record<string, unknown>): boolean {
+    if (this.stopRequested) return false;
+    if (this.recoveryPending) return true;
+    const delayMs = TRANSPORT_RECOVERY_DELAYS_MS[this.recoveryAttempts];
+    if (delayMs === undefined || !this.threadId || !stringValue(turn.id)) return false;
+    const attempt = ++this.recoveryAttempts;
+    this.turnId = undefined;
+    this.recoveryPending = true;
+    log.warn('app-server', 'transport-recovery', {
+      runId: this.runId, threadId: this.threadId, turnId: turn.id, attempt, delayMs,
+    });
+    this.publish([{
+      type: 'text', progressId: `${this.runId}:transport-recovery:${attempt}`,
+      delta: `连接中断，正在核对已保存记录并恢复当前会话（${attempt}/${TRANSPORT_RECOVERY_DELAYS_MS.length}）。\n\n`,
+    }]);
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = undefined;
+      void this.recoverTurn(turn).catch((error) => {
+        if (this.terminal || this.stopRequested) return;
+        log.warn('app-server', 'transport-recovery-failed', {
+          runId: this.runId, message: errorMessage(error),
+        });
+        this.finishTurn(turn);
+      });
+    }, delayMs);
+    return true;
+  }
+
+  private async recoverTurn(failedTurn: Record<string, unknown>): Promise<void> {
+    const response = recordValue(await this.request('thread/read', {
+      threadId: this.threadId, includeTurns: true,
+    }));
+    if (this.terminal || this.stopRequested || !this.recoveryPending) return;
+    const thread = recordValue(response?.thread);
+    if (!thread || thread.id !== this.threadId || !Array.isArray(thread.turns)) {
+      throw new Error('transport recovery history is incomplete');
+    }
+    const blocked = thread.turns.map(recordValue).find(turn => isCodexSafetyStop(turn?.error));
+    if (blocked) {
+      this.finishTurn({ status: 'failed', error: blocked.error });
+      return;
+    }
+    const saved = recordValue(thread.turns.at(-1));
+    if (!saved || saved.id !== failedTurn.id) {
+      throw new Error('transport recovery turn changed');
+    }
+    if (saved.status === 'inProgress') {
+      // A disconnect does not prove termination. Follow the existing active turn.
+      this.cancelRecovery();
+      this.turnId = stringValue(saved.id);
+      return;
+    }
+    if (saved.status === 'completed') {
+      const final = (Array.isArray(saved.items) ? saved.items : []).map(recordValue)
+        .filter(item => item?.type === 'agentMessage' && item.phase !== 'commentary').at(-1);
+      if (final) this.publish(this.translator.translate({ type: 'item.completed', item: normalizeItem(final) }));
+      this.cancelRecovery();
+      // Reuse normal completion semantics, including native goal continuation.
+      this.notification('turn/completed', { threadId: this.threadId, turn: saved });
+      return;
+    }
+    if (saved.status !== 'failed' || !isCodexTransportFailure(saved.error)) {
+      this.finishTurn(saved);
+      return;
+    }
+    // Native Codex reports a quiescent failed turn as systemError, not idle.
+    // The saved failed turn and its transport error above authorize recovery;
+    // neither an active nor an unloaded thread may receive another submission.
+    const status = recordValue(thread.status)?.type;
+    if (status !== 'idle' && status !== 'systemError') {
+      throw new Error('transport recovery thread is not quiescent');
+    }
+    this.cancelRecovery();
+    await this.startTurn([{ type: 'text', text: TRANSPORT_RECOVERY_INPUT }],
+      `${this.runId}:transport-recovery:${this.recoveryAttempts}`);
+  }
+
+  private cancelRecovery(): void {
+    if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = undefined;
+    this.recoveryPending = false;
   }
 
   private request(method: string, params: unknown): Promise<unknown> {
@@ -483,6 +594,7 @@ class CodexAppServerRun implements AgentRun {
 
   private fail(error: unknown): void {
     if (this.terminal) return;
+    this.cancelRecovery();
     this.terminal = true;
     this.publish(this.translator.fail(errorMessage(error)));
     this.queue.close();
@@ -594,4 +706,21 @@ function appServerError(value: unknown): string {
 
 function errorMessage(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
+}
+
+function isCodexTransportFailure(value: unknown): boolean {
+  const error = recordValue(value);
+  const info = error?.codexErrorInfo;
+  // Codex 0.159.2 exposes this transport exception as "other". Match only its
+  // runtime error prefix, never arbitrary user/agent text or a generic "network" word.
+  if (info === 'other') {
+    return stringValue(error?.message)?.startsWith('stream disconnected before completion: Transport error:') === true;
+  }
+  const structured = recordValue(info);
+  const detail = recordValue(structured?.httpConnectionFailed
+    ?? structured?.responseStreamConnectionFailed ?? structured?.responseStreamDisconnected
+    ?? structured?.responseTooManyFailedAttempts);
+  if (!detail) return false;
+  const status = detail.httpStatusCode;
+  return status == null || (typeof status === 'number' && (status < 400 || status === 408 || status >= 500));
 }

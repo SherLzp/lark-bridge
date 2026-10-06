@@ -320,6 +320,12 @@ Cloud-doc comments do not need a separate workspace binding or document allowlis
 
 ## Testing and CI
 
+### Codex response-stream recovery
+
+The app-server adapter leaves Codex's native retries alone and waits for the terminal turn status. A confirmed transport failure gets at most two additional recovery attempts, after 1 and 3 seconds, in the same thread, provider and model. Each attempt first reads saved history: completed work is returned, active work is followed, and only a failed transport turn on a quiescent thread (`idle` or Codex's post-failure `systemError`) receives an instruction to reconcile saved actions and continue unfinished work. The original user request and attachments are not replayed. Unconfirmed final text from a failed turn is discarded. Unknown errors, overload, quota/authentication/permission failures and safety stops are not recovered by this path; stop/new-message interruption cancels pending recovery. History-read failure or changed thread/turn state fails closed. Persistent transport failure still reports the real error. These bounds apply per bridge run, including native goal turns, and do not create a goal or change normal completion behavior.
+
+Codex 0.159.2 can expose the response-body transport exception as `codexErrorInfo: "other"`; the adapter recognizes only the specific runtime transport-error prefix for that compatibility case, not arbitrary conversation text. Structured transport error variants are preferred. See [OpenAI Docs: App Server](https://developers.openai.com/codex/app-server). Restart an already-running bridge after installing changed code.
+
 Local checks:
 
 ```bash
