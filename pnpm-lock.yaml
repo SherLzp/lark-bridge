@@ -12,7 +12,7 @@ overrides:
 
 patchedDependencies:
   '@iluolyx/aamp-feishu-bridge@0.1.52-dev.5':
-    hash: b2d82b7d6fac8f209641e797b1f2c089fdc983303cb6b0b0ebec67881294f1aa
+    hash: b4575c7249cd4bff175915f535ac6ece27ac1795d37d51087ca87c96555e70e9
     path: patches/@iluolyx__aamp-feishu-bridge@0.1.52-dev.5.patch
 
 importers:
@@ -24,7 +24,7 @@ importers:
         version: 1.4.0
       '@iluolyx/aamp-feishu-bridge':
         specifier: 0.1.52-dev.5
-        version: 0.1.52-dev.5(patch_hash=b2d82b7d6fac8f209641e797b1f2c089fdc983303cb6b0b0ebec67881294f1aa)
+        version: 0.1.52-dev.5(patch_hash=b4575c7249cd4bff175915f535ac6ece27ac1795d37d51087ca87c96555e70e9)
       '@larksuite/channel':
         specifier: ^0.6.0
         version: 0.6.0
@@ -2408,7 +2408,7 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
-  '@iluolyx/aamp-feishu-bridge@0.1.52-dev.5(patch_hash=b2d82b7d6fac8f209641e797b1f2c089fdc983303cb6b0b0ebec67881294f1aa)':
+  '@iluolyx/aamp-feishu-bridge@0.1.52-dev.5(patch_hash=b4575c7249cd4bff175915f535ac6ece27ac1795d37d51087ca87c96555e70e9)':
     dependencies:
       '@larksuiteoapi/node-sdk': 1.73.0
       aamp-sdk: '@luckyterry/aamp-sdk@0.1.24-dev.1'

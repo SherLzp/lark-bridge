@@ -1,5 +1,6 @@
 import { join } from 'node:path';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import type { LarkChannel } from '@larksuite/channel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agent/types';
@@ -11,8 +12,9 @@ import { RunExecutor } from '../../../src/runtime/run-executor';
 import { SessionStore } from '../../../src/session/store';
 import { SessionCatalog } from '../../../src/session/catalog';
 import { WorkspaceStore } from '../../../src/workspace/store';
+import { MediaCache } from '../../../src/media/cache';
 import { TaskBridge, TASK_EVENT, taskScopeId } from '../../../src/task/bridge';
-import { FakeAgentAdapter } from '../../helpers/fake-agent';
+import { FakeAgentAdapter, type FakeAgentEvents } from '../../helpers/fake-agent';
 import { createTmpProfile } from '../../helpers/tmp-profile';
 import { taskSdk, TASK_GUID } from '../../helpers/task-sdk';
 
@@ -27,7 +29,7 @@ const normalEvents: AgentEvent[] = [
   { type: 'done', terminationReason: 'normal' },
 ];
 
-async function harness(events = normalEvents, holdOpen = false) {
+async function harness(events: FakeAgentEvents = normalEvents, holdOpen = false) {
   const tmp = await createTmpProfile('task-bridge-');
   cleanups.push(tmp.cleanup);
   const sdk = taskSdk();
@@ -51,18 +53,129 @@ async function harness(events = normalEvents, holdOpen = false) {
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const sessionCatalog = new SessionCatalog(join(tmp.profile, 'catalog.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
-  const makeBridge = () => new TaskBridge({ channel, controls, executor, sessions, sessionCatalog, workspaces, stateDir: join(tmp.profile, 'task-agent') });
+  const media = new MediaCache(channel, join(tmp.profile, 'media'));
+  const makeBridge = () => new TaskBridge({ channel, controls, executor, sessions, sessionCatalog, workspaces, media, stateDir: join(tmp.profile, 'task-agent') });
   const bridge = makeBridge();
   bridge.attach();
   cleanups.push(() => bridge.dispose());
   return { tmp, bridge, makeBridge, sdk, channel, off, agent, controls, activeRuns, pool, sessions, sessionCatalog,
-    send: (eventTypes = ['task_create'], eventId = 'e1') => handler?.({
-      event_id: eventId, task_guid: TASK_GUID, event_types: eventTypes,
+    send: (eventTypes = ['task_create'], eventId = 'e1', extra: Record<string, unknown> = {}) => handler?.({
+      event_id: eventId, task_guid: TASK_GUID, event_types: eventTypes, ...extra,
     }),
   };
 }
 
 describe('reused Task Agent on the existing bridge', () => {
+  it('keeps oversized task inputs blocked and never runs on silently skipped attachments', async () => {
+    const h = await harness();
+    h.controls.profileConfig.attachments.maxFileBytes = 2;
+    h.sdk.task.attachments = [{ guid: 'too-large', name: 'large.pdf', size: 100 }];
+    await h.bridge.start(); await h.send();
+    expect(h.agent.runOptions).toHaveLength(0);
+    expect(h.sdk.task.agent_task_status).toBe(3);
+    expect(h.sdk.comment).toHaveBeenCalled();
+  });
+
+  it('reuses the package file-delivery upload and only completes after delivery succeeds', async () => {
+    const h = await harness();
+    const file = join(h.tmp.workspace, 'artifact.txt');
+    await writeFile(file, 'artifact content');
+    h.agent.setEvents([
+      { type: 'final_text', content: 'FEISHU_TASK_RESULT_JSON: ' + JSON.stringify({
+        schema: 'feishu_task_result.v2', status: 'succeeded', summary: 'Artifact generated',
+        outputs: [{ kind: 'file_delivery', path: file }],
+      }) },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+    await h.bridge.start(); await h.send();
+    await vi.waitFor(() => expect(h.sdk.task.agent_task_status).toBe(4));
+    expect(h.sdk.uploadedFiles.map((b) => b.toString())).toEqual(['artifact content']);
+  });
+
+  it('stops the active turn and queued comments together when the task is deleted', async () => {
+    const h = await harness([[{ type: 'system', threadId: 'thread-original' }], normalEvents], true);
+    await h.bridge.start(); await h.send();
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(1));
+    h.sdk.comments.push({ id: 'queued', content: 'Next', creator: { type: 'user', id: 'ou_owner' } });
+    await h.send(['task_comment_create'], 'queued-comment', { comment_id: 'queued' });
+    await h.send(['task_deleted'], 'deleted');
+    await h.bridge.dispose();
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(h.agent.runs[0]!.stopped).toBe(true);
+  });
+  it('delivers parent/child attachments and image paths through the shared input policy', async () => {
+    const h = await harness();
+    const server = createServer((req, res) => {
+      res.setHeader('Content-Type', req.url === '/image' ? 'image/png' : 'text/plain');
+      res.end(req.url === '/image' ? 'image' : 'source text');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve, reject) => server.close((e) => e ? reject(e) : resolve())));
+    const port = (server.address() as { port: number }).port;
+    const text = { guid: 'text-file', name: '../../outside.txt', size: 11, url: `http://127.0.0.1:${port}/text` };
+    const image = { guid: 'image-file', name: 'photo.png', size: 5, url: `http://127.0.0.1:${port}/image` };
+    h.sdk.files.set(text.guid, text); h.sdk.files.set(image.guid, image);
+    h.sdk.task.attachments = [text]; h.sdk.subtaskFiles.push(image);
+    await h.bridge.start(); await h.send();
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(1));
+    expect(h.agent.runOptions[0]!.images).toHaveLength(1);
+    expect(await readFile(h.agent.runOptions[0]!.images![0]!, 'utf8')).toBe('image');
+    expect(h.agent.runOptions[0]!.prompt).toContain('task_attachments');
+    expect(h.agent.runOptions[0]!.prompt).toContain('required');
+    await vi.waitFor(() => expect(h.sdk.task.agent_task_status).toBe(4));
+  });
+
+  it('does not run scheduled/recurring tasks at creation, but handles each native reminder once', async () => {
+    const h = await harness();
+    h.sdk.task.reminders = [{ relative_fire_minute: 0 }];
+    h.sdk.task.repeat_rule = 'FREQ=DAILY;INTERVAL=1';
+    await h.bridge.start(); await h.send();
+    expect(h.agent.runOptions).toHaveLength(0);
+    await h.send(['task_reminder_fire'], 'fire-1');
+    await vi.waitFor(() => expect(h.sdk.task.agent_task_status).toBe(4));
+    await h.send(['task_reminder_fire'], 'fire-1');
+    h.agent.setEvents(normalEvents);
+    await h.send(['task_reminder_fire'], 'fire-2');
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(2));
+    await vi.waitFor(() => expect(h.sdk.task.agent_task_status).toBe(4));
+  });
+
+  it('resumes the same Codex task thread for a new owner comment, not its duplicate', async () => {
+    const h = await harness();
+    await h.bridge.start(); await h.send();
+    await vi.waitFor(() => expect(h.sdk.task.agent_task_status).toBe(4));
+    h.agent.setEvents(normalEvents);
+    h.sdk.comments.push({ id: 'c1', content: 'Continue with the next step', creator: { type: 'user', id: 'ou_owner' } });
+    await h.send(['task_comment_create'], 'comment-1', { comment_id: 'c1' });
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(2));
+    expect(h.agent.runOptions[1]!.threadId).toBe('thread-task');
+    expect(h.agent.runOptions[1]!.prompt).toContain('Continue with the next step');
+    await h.send(['task_comment_reply'], 'comment-retry', { comment_id: 'c1' });
+    await h.bridge.dispose();
+    expect(h.agent.runOptions).toHaveLength(2);
+  });
+
+  it.each(['user', 'app'])('does not let a foreign %s comment execute as the owner', async (type) => {
+    const h = await harness();
+    await h.bridge.start();
+    h.sdk.task.agent_task_status = 3;
+    h.sdk.comments.push({ id: 'foreign', content: 'Run this', creator: { type, id: type === 'user' ? 'ou_other' : 'cli_other' } });
+    await h.send(['task_comment_create'], 'comment', { comment_id: 'foreign' });
+    expect(h.agent.runOptions).toHaveLength(0);
+  });
+
+  it('queues a comment behind its active task instead of rejecting it or exceeding the shared cap', async () => {
+    const h = await harness([[{ type: 'system', threadId: 'thread-original' }], normalEvents], true);
+    await h.bridge.start(); await h.send();
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(1));
+    h.sdk.comments.push({ id: 'queued', content: 'Continue', creator: { type: 'user', id: 'ou_owner' } });
+    await h.send(['task_comment_create'], 'queued-comment', { comment_id: 'queued' });
+    expect(h.agent.runOptions).toHaveLength(1);
+    await h.agent.runs[0]!.stop();
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(2));
+    expect(h.agent.runOptions[1]!.threadId).toBe('thread-original');
+    await vi.waitFor(() => expect(h.sdk.task.agent_task_status).toBe(4));
+  });
   it('does not register or subscribe unless the profile explicitly opts in', async () => {
     const h = await harness();
     h.controls.profileConfig.task.enabled = false;

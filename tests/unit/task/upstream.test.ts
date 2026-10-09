@@ -78,4 +78,26 @@ describe('pinned task package integration contracts', () => {
     expect(runtime.getStateSnapshot().tasks[taskId]?.status).toBe('failed');
     await runtime.stop();
   });
+
+  it('provides a delivery barrier before the next turn in the same task session', async () => {
+    const tmp = await createTmpProfile(); cleanups.push(tmp.cleanup);
+    const sdk = taskSdk();
+    const feishu = new OapiFeishuTaskClient(config.feishu, { client: sdk.raw, logger });
+    const aamp = Object.assign(new EventEmitter(), {
+      connect: async () => {}, disconnect: () => {},
+      sendTask: async (opts: { taskId?: string }) => ({ taskId: opts.taskId!, messageId: 'run' }),
+    });
+    const runtime = new FeishuTaskBridgeRuntime(config, { configDir: tmp.profile, feishuClient: feishu, aampClient: aamp, logger });
+    let handlers: Record<string, (data: unknown) => void> = {};
+    await runtime.start({ registerFeishuEventHandlers: (h) => { handlers = h; } });
+    await handlers[config.feishu.eventNames[0]!]!({ event_id: 'e1', task_guid: TASK_GUID, event_types: ['task_create'] });
+    const taskId = Object.keys(runtime.getStateSnapshot().tasks)[0]!;
+    aamp.emit('task.result', { taskId, status: 'completed', output: 'FEISHU_TASK_RESULT_JSON: ' + JSON.stringify({
+      schema: 'feishu_task_result.v2', status: 'answered', summary: 'Done', reply_written: false,
+    }) });
+    await runtime.flush();
+    expect(sdk.task.agent_task_status).toBe(4);
+    expect(runtime.getStateSnapshot().tasks[taskId]?.status).toBe('completed');
+    await runtime.stop();
+  });
 });

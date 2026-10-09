@@ -42,10 +42,11 @@ export class MediaCache {
   ): Promise<LocalAttachment[]> {
     const candidates: AttachmentCandidate[] = inputs.map((input) => {
       const hash = createHash('sha256').update(input.content).digest('hex');
+      const mime = input.mime.toLowerCase().trim();
       return {
-        absPath: join(this.rootDir, `${hash}.${safeExtensionForMime(input.mime)}`),
-        kind: input.mime.startsWith('image/') ? 'image' : 'file',
-        size: input.content.length, mime: input.mime, hash, source: 'lark',
+        absPath: join(this.rootDir, `${hash}.${safeExtensionForMime(mime)}`),
+        kind: mime.startsWith('image/') ? 'image' : 'file',
+        size: input.content.length, mime, hash, source: 'lark',
         ...(input.originalName ? { originalName: input.originalName } : {}),
       };
     });

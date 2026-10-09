@@ -14,7 +14,7 @@ index 33eea097003329335ae639644d55a6bc70e6d728..6f23fe58a64b9e0bf7e95cef3bd0f614
      retryBaseDelayMs?: number;
      retryMaxAttempts?: number;
 diff --git a/dist/task/feishu.js b/dist/task/feishu.js
-index 488fd4364689ec1f7dbfac510eb1914587b8fdbb..ef631531aa039660e9093b9e7dfe3ce5560dfa3e 100644
+index 488fd4364689ec1f7dbfac510eb1914587b8fdbb..2a440fba285fe879d061082cc62aa97fc5a4c0bd 100644
 --- a/dist/task/feishu.js
 +++ b/dist/task/feishu.js
 @@ -170,13 +170,17 @@ async function sleep(ms) {
@@ -57,28 +57,150 @@ index 488fd4364689ec1f7dbfac510eb1914587b8fdbb..ef631531aa039660e9093b9e7dfe3ce5
                  });
              };
          }
-@@ -500,7 +505,7 @@ export class OapiFeishuTaskClient {
+@@ -499,8 +504,9 @@ export class OapiFeishuTaskClient {
+             method: 'GET',
              url,
              responseType: 'arraybuffer',
++            maxContentLength: 50 * 1024 * 1024,
              $return_headers: true,
 -        }), this.retry, this.logger, `attachment.download attachment=${attachment.guid}`);
 +        }), this.retry, this.logger, `attachment.download attachment=${attachment.guid}`, false);
          return {
              attachment: resolvedAttachment,
              content: bufferFromHttpResponse(response),
+diff --git a/dist/task/runtime.d.ts b/dist/task/runtime.d.ts
+index da0708a7e59dfed70423152d055d7615b2de9c29..94975c7ba6f35c2a2d9c1af3219510db9253f848 100644
+--- a/dist/task/runtime.d.ts
++++ b/dist/task/runtime.d.ts
+@@ -71,6 +71,7 @@ interface AampClientLike {
+ }
+ export interface FeishuTaskBridgeRuntimeOptions {
+     configDir?: string;
++    incomingAttachmentPolicy?: () => { maxCount: number; maxFileBytes: number; maxBytes: number };
+     logger?: Logger;
+     feishuClient?: FeishuTaskClient;
+     aampClient?: AampClientLike;
+@@ -105,6 +106,7 @@ export declare class FeishuTaskBridgeRuntime {
+     constructor(config: BridgeConfig, options?: FeishuTaskBridgeRuntimeOptions);
+     start(options?: FeishuTaskBridgeStartOptions): Promise<void>;
+     stop(): Promise<void>;
++    flush(): Promise<void>;
+     getStateSnapshot(): BridgeState;
+     private ensureFeishuAgentRegistered;
+     private ensureFeishuTaskEventsSubscribed;
 diff --git a/dist/task/runtime.js b/dist/task/runtime.js
-index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..1c014fa5a965886741a052807ee081260ef4df5b 100644
+index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..f540fd31200a81a53149843cdca289109d4b318a 100644
 --- a/dist/task/runtime.js
 +++ b/dist/task/runtime.js
-@@ -1324,6 +1324,7 @@ export class FeishuTaskBridgeRuntime {
+@@ -1323,7 +1323,9 @@ export class FeishuTaskBridgeRuntime {
+     feishu;
      forceRegisterAgent;
      streamStepFlushIntervalMs;
++    incomingAttachmentPolicy;
      state = createDefaultBridgeState();
 +    persisting = Promise.resolve();
      ackCommentInFlight = new Set();
      helpCommentInFlight = new Set();
      resultInFlight = new Set();
-@@ -2367,7 +2368,7 @@ export class FeishuTaskBridgeRuntime {
+@@ -1339,6 +1341,7 @@ export class FeishuTaskBridgeRuntime {
+     stopping = false;
+     constructor(config, options = {}) {
+         this.config = config;
++        this.incomingAttachmentPolicy = options.incomingAttachmentPolicy;
+         this.configDir = options.configDir;
+         this.logger = createBridgeLogger(options.logger ?? console, Boolean(config.behavior.debug));
+         this.forceRegisterAgent = Boolean(options.forceRegisterAgent);
+@@ -1420,6 +1423,10 @@ export class FeishuTaskBridgeRuntime {
+         this.setConnectivity('feishu', 'disconnected');
+         await this.persistState();
+     }
++    async flush() {
++        await this.drainBackgroundTasks();
++        await this.persisting;
++    }
+     getStateSnapshot() {
+         return structuredClone(this.state);
+     }
+@@ -1760,43 +1767,33 @@ export class FeishuTaskBridgeRuntime {
+     }
+     async prepareFeishuTaskAttachments(task, aampTaskId) {
+         const attachments = [];
+-        const notes = [];
+-        const seenGuids = new Set();
+-        for (const ref of this.collectFeishuTaskAttachmentRefs(task)) {
+-            if (seenGuids.has(ref.attachment.guid))
+-                continue;
+-            seenGuids.add(ref.attachment.guid);
+-            if (attachments.length >= MAX_INCOMING_FEISHU_ATTACHMENTS) {
+-                notes.push(`Skipped ${describeFeishuAttachment(ref.attachment)} from ${ref.sourceLabel}: reached ${MAX_INCOMING_FEISHU_ATTACHMENTS} attachment limit.`);
+-                continue;
+-            }
+-            if (ref.attachment.size !== undefined
+-                && ref.attachment.size > MAX_INCOMING_FEISHU_ATTACHMENT_SIZE_BYTES) {
+-                notes.push(`Skipped ${describeFeishuAttachment(ref.attachment)} from ${ref.sourceLabel}: larger than ${MAX_INCOMING_FEISHU_ATTACHMENT_SIZE_BYTES} bytes.`);
+-                continue;
+-            }
+-            try {
+-                const downloaded = await this.feishu.downloadAttachment(ref.attachment);
+-                if (downloaded.content.byteLength > MAX_INCOMING_FEISHU_ATTACHMENT_SIZE_BYTES) {
+-                    notes.push(`Skipped ${describeFeishuAttachment(downloaded.attachment)} from ${ref.sourceLabel}: downloaded file is larger than ${MAX_INCOMING_FEISHU_ATTACHMENT_SIZE_BYTES} bytes.`);
+-                    continue;
+-                }
+-                const filename = resolveAampAttachmentFilename(ref, downloaded.contentType);
+-                attachments.push({
+-                    filename,
+-                    contentType: resolveAttachmentContentType(filename, downloaded.contentType),
+-                    content: downloaded.content,
+-                    size: downloaded.content.byteLength,
+-                });
+-            }
+-            catch (error) {
+-                notes.push(`Failed to download ${describeFeishuAttachment(ref.attachment)} from ${ref.sourceLabel}: ${error instanceof Error ? error.message : String(error)}`);
+-            }
+-        }
+-        if (attachments.length > 0 || notes.length > 0) {
+-            this.debugLog(`[feishu task ${task.guid}] prepared attachments downloaded=${attachments.length} notes=${notes.length}`, aampTaskId ? { taskId: aampTaskId } : undefined);
++        const limits = this.incomingAttachmentPolicy?.() ?? {
++            maxCount: MAX_INCOMING_FEISHU_ATTACHMENTS,
++            maxFileBytes: MAX_INCOMING_FEISHU_ATTACHMENT_SIZE_BYTES,
++            maxBytes: MAX_INCOMING_FEISHU_ATTACHMENTS * MAX_INCOMING_FEISHU_ATTACHMENT_SIZE_BYTES,
++        };
++        const refs = [...new Map(this.collectFeishuTaskAttachmentRefs(task)
++            .map((ref) => [ref.attachment.guid, ref])).values()];
++        if (refs.length > limits.maxCount)
++            throw new Error(`Task attachment count exceeds ${limits.maxCount}`);
++        const knownBytes = refs.reduce((sum, ref) => sum + (ref.attachment.size ?? 0), 0);
++        if (knownBytes > limits.maxBytes)
++            throw new Error(`Task attachments exceed ${limits.maxBytes} bytes`);
++        if (refs.some((ref) => (ref.attachment.size ?? 0) > limits.maxFileBytes))
++            throw new Error(`Task attachment exceeds ${limits.maxFileBytes} bytes`);
++        let bytes = 0;
++        for (const ref of refs) {
++            const downloaded = await this.feishu.downloadAttachment(ref.attachment);
++            bytes += downloaded.content.byteLength;
++            if (downloaded.content.byteLength > limits.maxFileBytes || bytes > limits.maxBytes)
++                throw new Error('Downloaded task attachments exceed the configured limit');
++            const filename = resolveAampAttachmentFilename(ref, downloaded.contentType);
++            attachments.push({
++                filename, contentType: resolveAttachmentContentType(filename, downloaded.contentType),
++                content: downloaded.content, size: downloaded.content.byteLength,
++            });
+         }
+-        return { attachments, notes };
++        return { attachments, notes: [] };
+     }
+     async handleFeishuTaskEvent(event) {
+         this.state.lastFeishuEventAt = new Date().toISOString();
+@@ -1876,7 +1873,7 @@ export class FeishuTaskBridgeRuntime {
+                 this.logger.log(`${formatTaskLogPrefix(task.guid, event.eventId)} remote attachments blocked category=input_attachment count=${attachmentRefs.length}`, { taskId: aampTaskId });
+                 return;
+             }
+-            const preparedAttachments = await this.prepareFeishuTaskAttachments(task, aampTaskId);
++            const preparedAttachments = await withPromptDispatchFailure('read_task_context', () => this.prepareFeishuTaskAttachments(task, aampTaskId));
+             const appOwnerId = await this.getAppOwnerId();
+             const dispatch = buildFeishuTaskDispatch(event, task, eventKind, {
+                 feishuAppId: this.config.feishu.appId,
+@@ -2367,7 +2364,7 @@ export class FeishuTaskBridgeRuntime {
          const latestTaskState = this.state.tasks[aampTaskId] ?? taskState;
          let completionError;
          try {
@@ -87,7 +209,7 @@ index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..1c014fa5a965886741a052807ee08126
          }
          catch (caughtError) {
              completionError = caughtError;
-@@ -2392,13 +2393,13 @@ export class FeishuTaskBridgeRuntime {
+@@ -2392,13 +2389,13 @@ export class FeishuTaskBridgeRuntime {
          resultHandledTaskIds.add(aampTaskId);
          const lastError = [
              message,
@@ -103,7 +225,7 @@ index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..1c014fa5a965886741a052807ee08126
              resultHandledTaskIds: [...resultHandledTaskIds],
              lastError,
              updatedAt: new Date().toISOString(),
-@@ -2406,7 +2407,7 @@ export class FeishuTaskBridgeRuntime {
+@@ -2406,7 +2403,7 @@ export class FeishuTaskBridgeRuntime {
          await this.persistState();
          const log = executionLocation === 'remote'
              ? `${formatTaskLogPrefix(finalTaskState.taskGuid)} result feishu write failure action=${action} category=finalized aamp_task=${aampTaskId} error=${message}`
@@ -112,7 +234,7 @@ index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..1c014fa5a965886741a052807ee08126
          this.logger.error(log, { taskId: aampTaskId });
      }
      async closeTaskResultAsFailure(aampTaskId, taskState, disposition) {
-@@ -2419,7 +2420,7 @@ export class FeishuTaskBridgeRuntime {
+@@ -2419,7 +2416,7 @@ export class FeishuTaskBridgeRuntime {
              }
          }
          await withPostPromptFeishuFailure('result_comment', () => this.commentTaskResultOnce(aampTaskId, taskState, disposition));
@@ -121,7 +243,7 @@ index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..1c014fa5a965886741a052807ee08126
          const latestTaskState = this.state.tasks[aampTaskId] ?? taskState;
          const resultHandledTaskIds = new Set(latestTaskState.resultHandledTaskIds ?? []);
          resultHandledTaskIds.add(aampTaskId);
-@@ -2852,7 +2853,8 @@ export class FeishuTaskBridgeRuntime {
+@@ -2852,7 +2849,8 @@ export class FeishuTaskBridgeRuntime {
          this.logger.debug(message, metadata);
      }
      async persistState() {

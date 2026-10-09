@@ -471,7 +471,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const taskBridge = controls.profileConfig.task.enabled && deps.appPaths?.mediaDir
     ? new TaskBridge({
-        channel, controls, executor, sessions, sessionCatalog, workspaces,
+        channel, controls, executor, sessions, sessionCatalog, workspaces, media,
         stateDir: join(dirname(deps.appPaths.mediaDir), 'task-agent'),
       })
     : undefined;
