@@ -1,0 +1,97 @@
+diff --git a/dist/task/feishu.d.ts b/dist/task/feishu.d.ts
+index 33eea097003329335ae639644d55a6bc70e6d728..6f23fe58a64b9e0bf7e95cef3bd0f614fecc4d83 100644
+--- a/dist/task/feishu.d.ts
++++ b/dist/task/feishu.d.ts
+@@ -1,8 +1,9 @@
+-import { type HttpInstance } from '@larksuiteoapi/node-sdk';
++import { type Client, type HttpInstance } from '@larksuiteoapi/node-sdk';
+ import type { BridgeConfig, FeishuAppOwner, FeishuDownloadedAttachment, FeishuTaskAttachment, FeishuTaskClient, FeishuTaskComment, FeishuTaskDetails, FeishuTaskEvent, FeishuTaskStepInput, FeishuTaskSubtask } from './types.js';
+ type FeishuConfig = BridgeConfig['feishu'];
+ type Logger = Pick<Console, 'error' | 'log'>;
+ interface OapiFeishuTaskClientOptions {
++    client?: Client;
+     logger?: Logger;
+     retryBaseDelayMs?: number;
+     retryMaxAttempts?: number;
+diff --git a/dist/task/feishu.js b/dist/task/feishu.js
+index 488fd4364689ec1f7dbfac510eb1914587b8fdbb..94904bb2c815891ae301b6cb0b3aebd8b1dcd3fc 100644
+--- a/dist/task/feishu.js
++++ b/dist/task/feishu.js
+@@ -170,13 +170,17 @@ async function sleep(ms) {
+         return;
+     await new Promise((resolve) => setTimeout(resolve, ms));
+ }
+-async function withRetry(operation, options, logger, label) {
++async function withRetry(operation, options, logger, label, checkEnvelope = true) {
+     let attempt = 0;
+     let lastError;
+     while (attempt < options.maxAttempts) {
+         attempt += 1;
+         try {
+-            return await operation();
++            const response = await operation();
++            if (checkEnvelope && asRecord(response)?.code !== 0) {
++                throw new Error(`Feishu ${label} failed with code ${asRecord(response)?.code ?? 'missing'}: ${asRecord(response)?.msg ?? 'invalid response'}`);
++            }
++            return response;
+         }
+         catch (error) {
+             lastError = error;
+@@ -385,7 +389,7 @@ export class OapiFeishuTaskClient {
+             baseDelayMs: options.retryBaseDelayMs ?? 300,
+         };
+         this.httpInstance = createFeishuHttpInstance(this.config.headers);
+-        this.client = new Client({
++        this.client = options.client ?? new Client({
+             appId: this.config.appId,
+             appSecret: this.config.appSecret ?? '',
+             ...(this.config.domain ? { domain: this.config.domain } : {}),
+@@ -423,7 +427,7 @@ export class OapiFeishuTaskClient {
+                     return;
+                 }
+                 this.logger.log(`[feishu ws] normalized event=${event.eventId} task=${event.taskGuid}`);
+-                void onEvent(event).catch((error) => {
++                return onEvent(event).catch((error) => {
+                     this.logger.error(`[feishu event ${event.eventId}] ${error.message}`);
+                 });
+             };
+@@ -500,7 +504,7 @@ export class OapiFeishuTaskClient {
+             url,
+             responseType: 'arraybuffer',
+             $return_headers: true,
+-        }), this.retry, this.logger, `attachment.download attachment=${attachment.guid}`);
++        }), this.retry, this.logger, `attachment.download attachment=${attachment.guid}`, false);
+         return {
+             attachment: resolvedAttachment,
+             content: bufferFromHttpResponse(response),
+diff --git a/dist/task/runtime.js b/dist/task/runtime.js
+index a91b1df5d5a6ae6d5bb9d216f98f59a8f9bad7bb..3a5fbb768801608d59a1cd29eb490b2934d8602b 100644
+--- a/dist/task/runtime.js
++++ b/dist/task/runtime.js
+@@ -2367,7 +2367,7 @@ export class FeishuTaskBridgeRuntime {
+         const latestTaskState = this.state.tasks[aampTaskId] ?? taskState;
+         let completionError;
+         try {
+-            await this.completeFeishuTasksOnce(aampTaskId, latestTaskState);
++            await this.markFeishuTasksBlockedOnce(aampTaskId, latestTaskState);
+         }
+         catch (caughtError) {
+             completionError = caughtError;
+@@ -2398,7 +2398,7 @@ export class FeishuTaskBridgeRuntime {
+         this.state.lastError = lastError;
+         this.state.tasks[aampTaskId] = {
+             ...finalTaskState,
+-            status: 'completed',
++            status: 'failed',
+             resultHandledTaskIds: [...resultHandledTaskIds],
+             lastError,
+             updatedAt: new Date().toISOString(),
+@@ -2419,7 +2419,7 @@ export class FeishuTaskBridgeRuntime {
+             }
+         }
+         await withPostPromptFeishuFailure('result_comment', () => this.commentTaskResultOnce(aampTaskId, taskState, disposition));
+-        await withPostPromptFeishuFailure('complete_status', () => this.completeFeishuTasksOnce(aampTaskId, this.state.tasks[aampTaskId] ?? taskState));
++        await withPostPromptFeishuFailure('complete_status', () => this.markFeishuTasksBlockedOnce(aampTaskId, this.state.tasks[aampTaskId] ?? taskState));
+         const latestTaskState = this.state.tasks[aampTaskId] ?? taskState;
+         const resultHandledTaskIds = new Set(latestTaskState.resultHandledTaskIds ?? []);
+         resultHandledTaskIds.add(aampTaskId);

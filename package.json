@@ -49,6 +49,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.4.0",
+    "@iluolyx/aamp-feishu-bridge": "0.1.52-dev.5",
     "@larksuite/channel": "^0.6.0",
     "commander": "^12.1.0",
     "cross-spawn": "^7.0.6",
@@ -100,7 +101,10 @@
     "onlyBuiltDependencies": [
       "esbuild",
       "protobufjs"
-    ]
+    ],
+    "patchedDependencies": {
+      "@iluolyx/aamp-feishu-bridge@0.1.52-dev.5": "patches/@iluolyx__aamp-feishu-bridge@0.1.52-dev.5.patch"
+    }
   },
   "keywords": [
     "feishu",
