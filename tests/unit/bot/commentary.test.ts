@@ -12,6 +12,23 @@ async function* events(): AsyncIterable<AgentEvent> {
 }
 
 describe('independent commentary delivery', () => {
+  it('sends complete Markdown commentary as a native rich post, not literal text', async () => {
+    const markdown = '目前进度：\n\n- **资料**：已取齐。\n- **系统**：推送至 `main`，**5 项**检查通过。\n\n**尚未完成：剩余处理。**';
+    async function* progress(): AsyncIterable<AgentEvent> {
+      yield { type: 'text', delta: markdown + '\n\n', progressId: 'styled-progress' };
+    }
+    const request = vi.fn(async () => ({ message_id: 'om_formatted' }));
+    const result: AgentEvent[] = [];
+    for await (const evt of forwardCommentary(progress(), { request }, 'run', 'om_origin', true)) result.push(evt);
+    const [path, init] = request.mock.calls[0]! as unknown as [string, RequestInit];
+    const body = JSON.parse(String(init.body));
+    expect(path).toBe('/open-apis/im/v1/messages/om_origin/reply');
+    expect(body.msg_type).toBe('post');
+    expect(body.reply_in_thread).toBe(true);
+    expect(JSON.parse(body.content)).toEqual({ zh_cn: { title: '', content: [[{ tag: 'md', text: markdown }]] } });
+    expect(result[0]).toMatchObject({ delivered: true });
+  });
+
   it('sends before task end and excludes only receipted progress from stop output', async () => {
     const sent: string[] = [];
     const client = { request: async (_path: string, init?: RequestInit) => {
@@ -25,7 +42,7 @@ describe('independent commentary delivery', () => {
     expect(sent).toHaveLength(0);
     const progress = (await iterator.next()).value;
     expect(sent).toHaveLength(1);
-    expect(JSON.parse(sent[0]!).text).toBe('Please confirm this step.');
+    expect(JSON.parse(sent[0]!).zh_cn.content[0][0].text).toBe('Please confirm this step.');
     expect(progress.delivered).toBe(true);
     state = reduce(state, progress);
     state = reduce(state, (await iterator.next()).value);

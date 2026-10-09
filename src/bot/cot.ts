@@ -24,6 +24,40 @@ const COT_BOUNDED_TEXT_FIELDS = new Set(['query', 'delta', 'title', 'content', '
 // start() — which runs before any agent event is drained and before the
 // plain-reply fallback — to undici's ~300s default.
 const COT_REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Lark stops accepting edits on a single message ("The message has reached the
+ * number of times it can be edited", code 230072) and a stale bubble cannot be
+ * revived — a long run then keeps working with a panel frozen at whatever it
+ * showed last. Publish into a fresh bubble instead of letting one message
+ * absorb an entire multi-hour run, and rotate immediately if Lark says the
+ * bubble is done.
+ */
+const COT_BUBBLE_ROTATE_MS = 30 * 60 * 1000;
+/** Counters for the next "why did the panel stop" investigation. */
+const COT_HEARTBEAT_MS = 10 * 60 * 1000;
+/**
+ * Transport failures are not terminal: a connect timeout must not silence the
+ * panel for the rest of the run. Replay the batch (a request that never
+ * connected cannot have been applied), then drop it and continue.
+ */
+const COT_UPDATE_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
+const LARK_MESSAGE_EDIT_LIMIT_CODE = 230072;
+
+/** True when Lark refuses further edits on this message (edit-count cap). */
+export function isMessageEditLimit(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === LARK_MESSAGE_EDIT_LIMIT_CODE) return true;
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  return new RegExp(`code=${LARK_MESSAGE_EDIT_LIMIT_CODE}\\b|reached the number of times it can be edited`).test(message);
+}
+
+/** True when retrying the same call can plausibly succeed. */
+function isTransportFailure(err: unknown): boolean {
+  const retryable = (err as { retryable?: unknown } | null)?.retryable;
+  return retryable === true
+    || ['UND_ERR_CONNECT_TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT']
+      .includes(String((err as { cause?: { code?: unknown } } | null)?.cause?.code ?? ''));
+}
 
 export class CotClient {
   private readonly baseUrl: string;
@@ -77,12 +111,16 @@ export class CotClient {
       // batch is an opaque "HTTP 400" that cannot be diagnosed from logs.
       throw Object.assign(new Error(`COT HTTP ${resp.status}${cotFailureDetail(text)}`), {
         retryable: resp.status === 429 || resp.status >= 500,
+        code: cotFailureCode(text),
       });
     }
     if (!text) return {};
     const data = JSON.parse(text) as { code?: number; msg?: string; data?: Record<string, unknown> } & Record<string, unknown>;
     if (data.code !== undefined && data.code !== 0) {
-      throw Object.assign(new Error(`COT API failed: code=${data.code} msg=${data.msg ?? '<no msg>'}`), { retryable: false });
+      throw Object.assign(new Error(`COT API failed: code=${data.code} msg=${data.msg ?? '<no msg>'}`), {
+        retryable: false,
+        code: data.code,
+      });
     }
     return data.data ?? data;
   }
@@ -155,7 +193,13 @@ export class CotPublisher {
   private buffer: CotEvent[] = [];
   private flushing: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private heartbeat: NodeJS.Timeout | undefined;
   private lastTimestamp = 0;
+  private bubbleStartedAt = 0;
+  private bubbleUpdates = 0;
+  private bubbleEvents = 0;
+  private retryIndex = 0;
+  private retryAt = 0;
   private readonly onDegraded?: (reason: string) => void;
 
   constructor(opts: {
@@ -177,31 +221,7 @@ export class CotPublisher {
   }
 
   async start(): Promise<void> {
-    // Single chat_id-addressed create. In topics the bubble follows
-    // originMessageId's thread (see CotClient.create); the caller passes an
-    // in-topic origin so it lands in the topic. On any failure we disable CoT
-    // and let the caller fall back to a plain reply — never retry, since a
-    // create that failed after committing server-side would leave a duplicate
-    // bubble spinning forever.
-    let created: Record<string, unknown>;
-    try {
-      created = await this.client.create(this.chatId, this.originMessageId);
-    } catch (err) {
-      this.disabled = true;
-      log.warn('cot', 'create-failed', { err: err instanceof Error ? err.message : String(err) });
-      return;
-    }
-    const cotId = stringValue(created.cot_id ?? created.cotId);
-    const messageId = stringValue(created.message_id ?? created.messageId);
-    if (!cotId || !messageId) {
-      this.disabled = true;
-      log.warn('cot', 'create-failed', {
-        err: `CreateCOT missing ids: ${JSON.stringify(created).slice(0, 200)}`,
-      });
-      return;
-    }
-    this.ref = { cotId, messageId };
-    log.info('cot', 'created', { cotId, messageId });
+    if (!(await this.openBubble())) return;
     this.enqueue('RUN_STARTED', {
       threadId: this.scope,
       runId: this.runId,
@@ -211,6 +231,88 @@ export class CotPublisher {
       stepId: `step-understand-${this.runId}`,
       stepName: '等待执行事件',
     });
+    this.heartbeat = setInterval(() => {
+      log.info('cot', 'heartbeat', {
+        updates: this.bubbleUpdates,
+        events: this.bubbleEvents,
+        buffered: this.buffer.length,
+        bubbleAgeMs: Date.now() - this.bubbleStartedAt,
+        inFlight: Boolean(this.flushing),
+        disabled: this.disabled,
+      });
+    }, COT_HEARTBEAT_MS);
+    this.heartbeat.unref();
+  }
+
+  /**
+   * Single chat_id-addressed create. In topics the bubble follows
+   * originMessageId's thread (see CotClient.create); the caller passes an
+   * in-topic origin so it lands in the topic. On any failure we disable CoT and
+   * let the caller fall back to a plain reply — never retry, since a create
+   * that failed after committing server-side would leave a duplicate bubble
+   * spinning forever.
+   */
+  private async openBubble(): Promise<CotRef | undefined> {
+    let created: Record<string, unknown>;
+    try {
+      created = await this.client.create(this.chatId, this.originMessageId);
+    } catch (err) {
+      this.disabled = true;
+      log.warn('cot', 'create-failed', { err: err instanceof Error ? err.message : String(err) });
+      return undefined;
+    }
+    const cotId = stringValue(created.cot_id ?? created.cotId);
+    const messageId = stringValue(created.message_id ?? created.messageId);
+    if (!cotId || !messageId) {
+      this.disabled = true;
+      log.warn('cot', 'create-failed', {
+        err: `CreateCOT missing ids: ${JSON.stringify(created).slice(0, 200)}`,
+      });
+      return undefined;
+    }
+    this.ref = { cotId, messageId };
+    this.bubbleStartedAt = Date.now();
+    this.bubbleUpdates = 0;
+    this.bubbleEvents = 0;
+    log.info('cot', 'created', { cotId, messageId });
+    return this.ref;
+  }
+
+  /**
+   * Continue publishing in a fresh bubble: Lark's per-message edit cap ends the
+   * life of any single bubble, and a run must not go silent because of it.
+   */
+  private async rotate(reason: string): Promise<boolean> {
+    const previous = this.ref;
+    const created = await this.openBubble();
+    if (!created) {
+      // Keep the old bubble addressable so finish() can still close it; an
+      // abandoned bubble keeps Lark's spinner and cancel affordance forever.
+      this.ref = previous;
+      return false;
+    }
+    // The superseded bubble must be closed explicitly: Lark renders an
+    // uncompleted COT as still running, so the old segment would keep showing
+    // "thinking" with a cancel button that no longer belongs to this run.
+    await this.completeBubble(previous, 'done');
+    log.warn('cot', 'rotated', {
+      reason,
+      from: previous?.cotId,
+      to: created.cotId,
+    });
+    return true;
+  }
+
+  /** Best-effort close; a bubble Lark already closed is not an error. */
+  private async completeBubble(ref: CotRef | undefined, reason: string): Promise<void> {
+    if (!ref) return;
+    try {
+      await this.client.complete(ref, reason);
+    } catch (err) {
+      const message = cotErrorReason(err);
+      if (/already in terminal status/.test(message)) return;
+      log.warn('cot', 'complete-failed', { err: message, cotId: ref.cotId });
+    }
   }
 
   enqueue(eventType: string, content: unknown): void {
@@ -268,6 +370,10 @@ export class CotPublisher {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    if (this.heartbeat) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+    }
     await this.flush();
     if (this.disabled || !this.ref) return;
     try {
@@ -283,10 +389,11 @@ export class CotPublisher {
 
   private scheduleFlush(): void {
     if (this.timer || this.flushing) return;
+    const wait = Math.max(COT_UPDATE_THROTTLE_MS, this.retryAt - Date.now());
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.flush();
-    }, COT_UPDATE_THROTTLE_MS);
+    }, wait);
   }
 
   private async flush(): Promise<void> {
@@ -296,6 +403,13 @@ export class CotPublisher {
       if (this.buffer.length > 0 && !this.disabled) await this.flush();
       return;
     }
+    if (this.bubbleStartedAt && Date.now() - this.bubbleStartedAt >= COT_BUBBLE_ROTATE_MS) {
+      if (!(await this.rotate('age-limit'))) {
+        this.disabled = true;
+        this.onDegraded?.(this.degradedReason ?? 'bubble rotation failed');
+        return;
+      }
+    }
     const events = this.buffer.splice(0);
     if (events.length === 0) return;
     const ref = this.ref;
@@ -304,11 +418,43 @@ export class CotPublisher {
         await this.client.update(ref, events.slice(sent, sent + COT_EVENTS_PER_CALL));
       }
     })()
-      .catch((err) => {
+      .then(() => {
+        this.bubbleUpdates += Math.ceil(events.length / COT_EVENTS_PER_CALL);
+        this.bubbleEvents += events.length;
+        this.retryIndex = 0;
+        this.retryAt = 0;
+      })
+      .catch(async (err: unknown) => {
+        const reason = cotErrorReason(err);
+        if (isMessageEditLimit(err)) {
+          log.warn('cot', 'edit-limit', { err: reason, updates: this.bubbleUpdates });
+          this.buffer.unshift(...events);
+          if (await this.rotate('edit-limit')) return;
+          this.disabled = true;
+          this.degradedReason = reason;
+          this.onDegraded?.(reason);
+          return;
+        }
+        if (isTransportFailure(err) && this.retryIndex < COT_UPDATE_RETRY_DELAYS_MS.length) {
+          const delayMs = COT_UPDATE_RETRY_DELAYS_MS[this.retryIndex]!;
+          this.retryIndex += 1;
+          this.retryAt = Date.now() + delayMs;
+          this.buffer.unshift(...events);
+          log.warn('cot', 'update-retry', { err: reason, attempt: this.retryIndex, delayMs });
+          return;
+        }
+        if (isTransportFailure(err)) {
+          // Bounded retries spent: drop this batch and keep the panel alive for
+          // every later event instead of disabling it for the rest of the run.
+          this.retryIndex = 0;
+          this.retryAt = 0;
+          log.warn('cot', 'update-dropped', { err: reason, events: events.length });
+          return;
+        }
         this.disabled = true;
-        this.degradedReason = cotErrorReason(err);
-        log.warn('cot', 'update-failed', { err: this.degradedReason });
-        this.onDegraded?.(this.degradedReason);
+        this.degradedReason = reason;
+        log.warn('cot', 'update-failed', { err: reason });
+        this.onDegraded?.(reason);
       })
       .finally(() => {
         this.flushing = undefined;
@@ -362,8 +508,7 @@ export async function consumeCotEvents(
   function publishStatus(): void {
     const now = Date.now();
     const silentSeconds = Math.floor((now - (lastActivityAt ?? startedAt)) / 1000);
-    const lastTime = lastActivityAt === undefined ? '无'
-      : new Date(lastActivityAt).toISOString().slice(11, 19) + ' UTC';
+    const lastTime = lastActivityAt === undefined ? '无' : statusClock(lastActivityAt);
     closeStatus();
     statusStep = {
       stepId: `status-${publisher.runId}-${++statusIndex}`,
@@ -606,6 +751,31 @@ function cotFailureDetail(body: string): string {
     const trimmed = body.trim().slice(0, 200);
     return trimmed ? ` (${trimmed})` : '';
   }
+}
+
+/** Lark reports some rejections as HTTP 400 with the real code in the body. */
+function cotFailureCode(body: string): number | undefined {
+  try {
+    const parsed = JSON.parse(body) as { code?: unknown };
+    return typeof parsed.code === 'number' ? parsed.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Status clock for the operator-facing progress step. Tokyo time: the operator
+ * reads these groups in JST, so a UTC stamp disagreed with every other clock in
+ * the room by nine hours.
+ */
+function statusClock(ms: number): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Tokyo',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(new Date(ms)) + ' JST';
 }
 
 function stringValue(value: unknown): string | undefined {

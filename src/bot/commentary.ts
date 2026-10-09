@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentEvent } from '../agent/types';
 import { maskEmails } from '../card/mask-email';
+import { markdownPost } from '../card/markdown-post';
 import { log } from '../core/logger';
 import type { CotClient } from './cot';
 
@@ -29,8 +30,8 @@ export async function* forwardCommentary(
         const uuid = createHash('sha256').update(JSON.stringify([runId, evt.progressId, offset]))
           .digest('hex').slice(0, 40);
         const body = JSON.stringify({
-          msg_type: 'text', uuid, reply_in_thread: replyInThread,
-          content: JSON.stringify({ text: characters.slice(offset, offset + 12_000).join('') }),
+          msg_type: 'post', uuid, reply_in_thread: replyInThread,
+          content: JSON.stringify(markdownPost(characters.slice(offset, offset + 12_000).join(''))),
         });
         for (let attempt = 0; ; attempt++) {
           try {

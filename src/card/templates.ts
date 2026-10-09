@@ -197,6 +197,7 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/task [status]` `/task stop <GUID>` — 管理员查看或中断飞书任务运行',
         '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',
         '- `/timeout comment:<scopeHash> N` — 管理员设置云文档评论任务探活',
+        '- `/model [gpt6|ds|<slug> <provider> [effort]|default]` — 切换本对话模型(立即生效)',
         '- `/ps` — 列出本机所有 bot,标识当前正在回复的那个',
         '- `/exit <id|#>` — 关掉指定 bot(用 `/ps` 看 id/序号)',
         '- `/reconnect` — 强制重连 WebSocket(网络抖动后 bot 没反应时用)',

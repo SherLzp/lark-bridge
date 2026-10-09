@@ -1,10 +1,17 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
+import {
+  DEFAULT_MODEL,
+  modelLabel,
+  normalizeModelSelection,
+  supportedModels,
+  type ModelRoute,
+} from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
@@ -180,6 +187,7 @@ const handlers: Record<string, Handler> = {
   '/config': handleConfig,
   '/stop': handleStop,
   '/timeout': handleTimeout,
+  '/model': handleModel,
   '/ps': handlePs,
   '/exit': handleExit,
   '/doctor': handleDoctor,
@@ -207,6 +215,9 @@ const ADMIN_COMMANDS = new Set([
   '/ws',
   '/invite',
   '/remove',
+  // Switching a chat's model changes what the account is billed and which
+  // provider processes the conversation — owner/admin only.
+  '/model',
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
@@ -953,6 +964,154 @@ async function handleTimeout(args: string, ctx: CommandContext): Promise<void> {
   ctx.sessions.setIdleTimeoutMinutes(scope, n);
   log.info('command', 'timeout-set', { scope, minutes: n, targeted: parsed.targeted });
   await reply(ctx, `✅ 当前 session 探活已设为 ${n} 分钟。`);
+}
+
+/**
+ * `/model` — switch the model route for the current chat (DM or group).
+ *
+ * The route is stored per chatId in `preferences.chatModelOverrides`, the same
+ * shape an operator writes by hand, so it survives restarts. Because
+ * `savePreferencesConfig` refreshes `controls.profileConfig` in place — the
+ * object the run flow resolves its route from — the next message in this chat
+ * already runs on the new route; no bridge restart is involved.
+ */
+const MODEL_ROUTE_ALIASES: Record<string, ModelRoute> = {
+  gpt6: { model: 'gpt-6-astra', modelProvider: 'hybrid' },
+  'gpt-6-astra': { model: 'gpt-6-astra', modelProvider: 'hybrid' },
+  ds: { model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max' },
+  'deepseek-flash': {
+    model: 'deepseek-flash',
+    modelProvider: 'deepseek_native',
+    reasoningEffort: 'max',
+  },
+};
+
+const MODEL_USAGE = [
+  '用法:',
+  '- `/model` 查看本对话当前的模型',
+  '- `/model gpt6` → `gpt-6-astra`(hybrid)',
+  '- `/model ds` → `deepseek-flash`(deepseek_native · max)',
+  '- `/model <slug> <provider> [effort]` 任意 Codex 模型组合',
+  '- `/model default` 恢复账号默认',
+  '',
+  '路由按 chat(群/私聊)保存,对本对话的后续消息立即生效,不需要重启 bridge。',
+].join('\n');
+
+export type ParsedModelRoute =
+  | { action: 'show' }
+  | { action: 'clear' }
+  | { action: 'set'; route: ModelRoute }
+  | { action: 'error'; message: string };
+
+export function parseModelRouteArgs(args: string): ParsedModelRoute {
+  const tokens = args.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { action: 'show' };
+  if (tokens.length === 1) {
+    const token = tokens[0]!;
+    if (token.toLowerCase() === 'default') return { action: 'clear' };
+    const alias = MODEL_ROUTE_ALIASES[token.toLowerCase()];
+    if (!alias) {
+      return {
+        action: 'error',
+        message: `未知模型「${token}」。可用别名:${Object.keys(MODEL_ROUTE_ALIASES).join(', ')},或用 \`/model <slug> <provider> [effort]\`。`,
+      };
+    }
+    return { action: 'set', route: { ...alias } };
+  }
+  if (tokens.length > 3) {
+    return { action: 'error', message: '参数太多:最多 `<slug> <provider> [effort]` 三个。' };
+  }
+  const [model, modelProvider, reasoningEffort] = tokens as [string, string, string?];
+  return {
+    action: 'set',
+    route: { model, modelProvider, ...(reasoningEffort ? { reasoningEffort } : {}) },
+  };
+}
+
+/** Codex reads model metadata from its catalog; a routed chat needs it too. */
+function defaultCodexModelCatalog(profile: ProfileConfig): string | undefined {
+  const home = profile.codex?.codexHome ?? join(homedir(), '.codex');
+  const catalog = join(home, 'models.json');
+  return existsSync(catalog) ? catalog : undefined;
+}
+
+function describeModelRoute(ctx: CommandContext, route: ModelRoute | undefined): string {
+  if (route) {
+    const effort = route.reasoningEffort ? ` · ${route.reasoningEffort}` : '';
+    return `🧭 本对话模型:\`${route.model}\`(${route.modelProvider}${effort})`;
+  }
+  const fallback = modelLabel(
+    ctx.controls.profileConfig.agentKind,
+    ctx.controls.profileConfig.preferences.model,
+  );
+  return `🧭 本对话模型:跟随账号默认(${fallback})`;
+}
+
+async function handleModel(args: string, ctx: CommandContext): Promise<void> {
+  const chatId = ctx.msg.chatId;
+  const preferences = ctx.controls.profileConfig.preferences;
+  const overrides = preferences.chatModelOverrides ?? {};
+  const parsed = parseModelRouteArgs(args);
+
+  if (parsed.action === 'show') {
+    await reply(ctx, `${describeModelRoute(ctx, overrides[chatId])}\n\n${MODEL_USAGE}`);
+    return;
+  }
+  if (parsed.action === 'error') {
+    await reply(ctx, `❌ ${parsed.message}\n\n${MODEL_USAGE}`);
+    return;
+  }
+
+  const nextOverrides = { ...overrides };
+  if (parsed.action === 'clear') {
+    delete nextOverrides[chatId];
+  } else {
+    const { model, modelProvider, reasoningEffort } = parsed.route;
+    if (!model || !modelProvider) {
+      await reply(ctx, `❌ 模型和 provider 都不能为空。\n\n${MODEL_USAGE}`);
+      return;
+    }
+    const catalog = defaultCodexModelCatalog(ctx.controls.profileConfig);
+    nextOverrides[chatId] = {
+      model,
+      modelProvider,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(catalog ? { modelCatalog: catalog } : {}),
+    };
+  }
+
+  // Keep the key present even when empty: `savePreferencesConfig` merges the
+  // stored preferences under ours, so a missing key would resurrect the route
+  // we just cleared.
+  const nextPreferences: AppPreferences = {
+    ...preferences,
+    chatModelOverrides: nextOverrides,
+  };
+  await savePreferencesConfig(
+    ctx,
+    nextPreferences,
+    getRequireMentionInGroup(ctx.controls.cfg),
+    ctx.controls.profileConfig.larkCli.identityPreset,
+    ctx.controls.profileConfig.mode,
+  );
+
+  const route = nextOverrides[chatId];
+  log.info('command', 'model-route', {
+    chatId,
+    action: parsed.action,
+    model: route?.model,
+    modelProvider: route?.modelProvider,
+    reasoningEffort: route?.reasoningEffort,
+  });
+  if (!route) {
+    await reply(ctx, '✅ 已恢复账号默认模型,下一条消息生效。');
+    return;
+  }
+  const effort = route.reasoningEffort ? ` · ${route.reasoningEffort}` : '';
+  await reply(
+    ctx,
+    `✅ 本对话模型已切换为 \`${route.model}\`(${route.modelProvider}${effort}),下一条消息生效。\n要恢复账号默认发 \`/model default\`。`,
+  );
 }
 
 function parseTimeoutTarget(input: string, currentScope: string): {

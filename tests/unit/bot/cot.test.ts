@@ -27,13 +27,14 @@ describe('COT event mapping', () => {
       const steps = () => client.events.filter(e => e.event_type === 'STEP_STARTED')
         .map(e => JSON.parse(e.content).stepName).join('\n');
       expect(steps()).toContain('暂无新进展');
-      expect(steps()).toContain('12:00:00 UTC');
+      // Status clock is Tokyo time: 12:00Z is 21:00 JST.
+      expect(steps()).toContain('21:00:00 JST');
       expect(steps()).toContain('工具调用开始');
       events.push({ type: 'tool_result', id: 'tool', output: 'sensitive output', isError: false });
       release();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(steps().split('\n').at(-1)).toContain('工具返回');
-      expect(steps().split('\n').at(-1)).toContain('12:02:01 UTC');
+      expect(steps().split('\n').at(-1)).toContain('21:02:01 JST');
       expect(steps().split('\n').at(-1)).not.toContain('暂无新进展');
       expect(JSON.stringify(client.events)).not.toContain('sensitive output');
       if (terminal === 'throw') fail = true;
@@ -438,6 +439,67 @@ describe('COT event mapping', () => {
     expect(publisher.disabled).toBe(false);
   });
 
+  it('keeps publishing after a transport failure instead of silencing the bubble', async () => {
+    vi.useFakeTimers();
+    const client = new FakeCotClient();
+    const onDegraded = vi.fn();
+    const publisher = new CotPublisher({
+      client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'run-transport', scope: 'oc_chat', inputPreview: 'run', onDegraded,
+    });
+    try {
+      await publisher.start();
+      client.failUpdate = Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+      publisher.enqueue('STEP_STARTED', { stepId: 'step-1', stepName: '持续运行中' });
+      await vi.advanceTimersByTimeAsync(601);
+      expect(publisher.disabled).toBe(false);
+      expect(onDegraded).not.toHaveBeenCalled();
+      client.failUpdate = undefined;
+      await vi.advanceTimersByTimeAsync(1_001);
+      const names = client.events.map((event) => JSON.parse(event.content).stepName).filter(Boolean);
+      expect(names).toContain('持续运行中');
+      expect(publisher.disabled).toBe(false);
+    } finally {
+      await publisher.finish('done');
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues in a fresh bubble once Lark refuses further edits', async () => {
+    vi.useFakeTimers();
+    const client = new FakeCotClient();
+    const onDegraded = vi.fn();
+    const publisher = new CotPublisher({
+      client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'run-rotate', scope: 'oc_chat', inputPreview: 'run', onDegraded,
+    });
+    try {
+      await publisher.start();
+      client.failUpdate = Object.assign(
+        new Error('COT HTTP 400 (code=230072 The message has reached the number of times it can be edited.)'),
+        { code: 230072 },
+      );
+      publisher.enqueue('STEP_STARTED', { stepId: 'step-1', stepName: '第二段进度' });
+      await vi.advanceTimersByTimeAsync(601);
+      client.failUpdate = undefined;
+      await vi.advanceTimersByTimeAsync(601);
+      expect(client.createCalls).toHaveLength(2);
+      expect(client.updateRefs.at(-1)).toMatchObject({ cotId: 'cot_fake_2' });
+      const names = client.events.map((event) => JSON.parse(event.content).stepName).filter(Boolean);
+      expect(names).toContain('第二段进度');
+      // The superseded bubble is closed, so Lark stops rendering it as running
+      // (no stale spinner or cancel button on the old segment).
+      expect(client.completedRefs[0]).toEqual({ cotId: 'cot_fake', messageId: 'om_cot_fake' });
+      expect(client.completed[0]).toBe('done');
+      expect(publisher.disabled).toBe(false);
+      expect(onDegraded).not.toHaveBeenCalled();
+    } finally {
+      await publisher.finish('done');
+      expect(client.completedRefs.at(-1)).toMatchObject({ cotId: 'cot_fake_2' });
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the server error detail when a CoT call is rejected', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(
@@ -489,7 +551,9 @@ describe('COT event mapping', () => {
 class FakeCotClient {
   events: Array<{ event_type: string; content: string; timestamp: number }> = [];
   updateCalls: number[] = [];
+  updateRefs: unknown[] = [];
   completed: string[] = [];
+  completedRefs: unknown[] = [];
   createCalls: Array<{ chatId: string; originMessageId?: string }> = [];
   failUpdate: Error | undefined;
   failCreate: Error | undefined;
@@ -499,11 +563,14 @@ class FakeCotClient {
   async create(chatId: string, originMessageId?: string): Promise<Record<string, unknown>> {
     this.createCalls.push({ chatId, originMessageId });
     if (this.failCreate) throw this.failCreate;
-    return this.createResult ?? { cot_id: 'cot_fake', message_id: 'om_cot_fake' };
+    if (this.createResult) return this.createResult;
+    const index = this.createCalls.length;
+    return { cot_id: index === 1 ? 'cot_fake' : `cot_fake_${index}`, message_id: index === 1 ? 'om_cot_fake' : `om_cot_fake_${index}` };
   }
 
-  async update(_ref: unknown, events: readonly { event_type: string; content: string; timestamp: number }[]): Promise<void> {
+  async update(ref: unknown, events: readonly { event_type: string; content: string; timestamp: number }[]): Promise<void> {
     if (this.failUpdate) throw this.failUpdate;
+    this.updateRefs.push(ref);
     this.updateCalls.push(events.length);
     if (
       this.maxContentBytes &&
@@ -516,6 +583,7 @@ class FakeCotClient {
 
   async complete(_ref: unknown, reason: string): Promise<void> {
     this.completed.push(reason);
+    this.completedRefs.push(_ref);
   }
 }
 
