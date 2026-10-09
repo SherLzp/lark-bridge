@@ -1,6 +1,6 @@
 {
   "name": "lark-channel-bridge",
-  "version": "0.7.1-airax.3",
+  "version": "0.7.1-airax.4",
   "description": "Bridge Feishu/Lark messenger with local CLI coding agents",
   "type": "module",
   "packageManager": "pnpm@10.33.0",
@@ -30,6 +30,8 @@
     "bin",
     "README.md",
     "README.zh.md",
+    "docs/task-agent.md",
+    "patches",
     "LICENSE"
   ],
   "scripts": {
@@ -51,6 +53,8 @@
     "@clack/prompts": "^1.4.0",
     "@iluolyx/aamp-feishu-bridge": "0.1.52-dev.5",
     "@larksuite/channel": "^0.6.0",
+    "@larksuiteoapi/node-sdk": "1.73.0",
+    "aamp-sdk": "npm:@luckyterry/aamp-sdk@0.1.24-dev.1",
     "commander": "^12.1.0",
     "cross-spawn": "^7.0.6",
     "graceful-fs": "^4.2.11",
@@ -95,7 +99,9 @@
   },
   "pnpm": {
     "overrides": {
-      "protobufjs": "7.6.1",
+      "protobufjs": "7.6.5",
+      "qs": "6.16.0",
+      "@luckyterry/aamp-sdk>nodemailer": "10.0.9",
       "ws": "8.21.3"
     },
     "onlyBuiltDependencies": [
