@@ -11,8 +11,8 @@ export interface AttachmentCandidate {
   mime: string;
   hash: string;
   source: 'lark';
-  sourceMessageId: string;
-  sourceFileKey: string;
+  sourceMessageId?: string;
+  sourceFileKey?: string;
   originalName?: string;
 }
 

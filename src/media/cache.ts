@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { LarkChannel, ResourceDescriptor } from '@larksuite/channel';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
+import { writeFileAtomic } from '../platform/atomic-write';
 import {
   normalizeAttachments,
   safeExtensionForMime,
@@ -32,6 +33,31 @@ export class MediaCache {
   constructor(channel: LarkChannel, rootDir: string = paths.mediaDir) {
     this.channel = channel;
     this.rootDir = rootDir;
+  }
+
+  /** Required Task inputs have no IM message id; validate the whole batch before persisting. */
+  async ingestRequired(
+    inputs: readonly { content: Buffer; mime: string; originalName?: string }[],
+    options: MediaResolveOptions = {},
+  ): Promise<LocalAttachment[]> {
+    const candidates: AttachmentCandidate[] = inputs.map((input) => {
+      const hash = createHash('sha256').update(input.content).digest('hex');
+      return {
+        absPath: join(this.rootDir, `${hash}.${safeExtensionForMime(input.mime)}`),
+        kind: input.mime.startsWith('image/') ? 'image' : 'file',
+        size: input.content.length, mime: input.mime, hash, source: 'lark',
+        ...(input.originalName ? { originalName: input.originalName } : {}),
+      };
+    });
+    const attachments = normalizeAttachments(candidates, options).map((a) => ({ ...a, requiredness: 'required' as const }));
+    if (attachments.some((a) => a.decision !== 'accepted')) return attachments;
+    for (const [index, attachment] of attachments.entries()) {
+      await writeFileAtomic(attachment.absPath, inputs[index]!.content, { mode: 0o600 });
+    }
+    if (typeof options.cacheMaxBytes === 'number') {
+      await enforceCacheMaxBytes(this.rootDir, options.cacheMaxBytes, new Set(attachments.map((a) => a.absPath)));
+    }
+    return attachments;
   }
 
   async resolve(
