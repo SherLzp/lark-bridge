@@ -194,6 +194,7 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/status` — 当前状态',
         '- `/stop` — 结束当前正在跑的任务（也可点卡片底部 ⏹ 终止 按钮）',
         '- `/stop comment:<scopeHash>` — 管理员停止云文档评论任务',
+        '- `/task [status]` `/task stop <GUID>` — 管理员查看或中断飞书任务运行',
         '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',
         '- `/timeout comment:<scopeHash> N` — 管理员设置云文档评论任务探活',
         '- `/ps` — 列出本机所有 bot,标识当前正在回复的那个',

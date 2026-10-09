@@ -13,7 +13,8 @@ export interface FingerprintInputV2 {
 }
 
 export interface ResourceScopeDigestInput {
-  source: 'im' | 'card' | 'comment' | 'meeting';
+  source: 'im' | 'card' | 'comment' | 'meeting' | 'task';
+  taskGuid?: string;
   chatId?: string;
   threadId?: string;
   commentScopeId?: string;
@@ -56,6 +57,7 @@ export function accessPolicyDigest(access: ProfileConfig['access']): string {
 export function resourceScopeDigest(input: ResourceScopeDigestInput): string {
   return digestCanonical({
     source: input.source,
+    ...(input.taskGuid ? { taskGuid: input.taskGuid } : {}),
     chatId: input.chatId ?? null,
     threadId: input.threadId ?? null,
     commentScopeId: input.commentScopeId ?? null,

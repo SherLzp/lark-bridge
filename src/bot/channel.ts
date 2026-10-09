@@ -54,6 +54,7 @@ import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrat
 import type { ScopeContext } from '../policy/run-policy';
 import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
+import { TaskBridge } from '../task/bridge';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
@@ -468,6 +469,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     controls.meeting = meetingManager;
   }
 
+  const taskBridge = controls.profileConfig.task.enabled && deps.appPaths?.mediaDir
+    ? new TaskBridge({
+        channel, controls, executor, sessions, sessionCatalog, workspaces,
+        stateDir: join(dirname(deps.appPaths.mediaDir), 'task-agent'),
+      })
+    : undefined;
+  taskBridge?.attach();
+  controls.task = taskBridge;
+
   await channel.connect();
   const ownerRefresh = createOwnerRefreshController({
     controls,
@@ -487,6 +497,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       ...(identity.name ? { name: identity.name } : {}),
     });
   }
+  await taskBridge?.start();
   log.info('ws', 'connected', {
     bot: identity?.name ?? 'unknown',
     openId: identity?.openId ?? '-',
@@ -521,6 +532,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // reconnect would be surprising.
       meetingManager?.dispose();
       controls.meeting = undefined;
+      await taskBridge?.dispose();
+      controls.task = undefined;
       pending.cancelAll();
       const [disconnectResult, stopAllResult, ...flushResults] = await Promise.allSettled([
         channel.disconnect(),

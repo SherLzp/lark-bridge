@@ -1,0 +1,72 @@
+# 复用现有机器人接入飞书任务
+
+## 接入方式
+
+`@larktask/aamp-feishu-task-agent` 是安装管理器，不能把它的 CLI 主入口当库导入。
+Bridge 复用该安装器实际采用的 `@iluolyx/aamp-feishu-bridge@0.1.52-dev.5` 的任务模块，
+而不是重新实现任务协议、上下文组装、结果解析和交付。
+
+- 现有 `channel.onRawEvent` 提供唯一事件连接；注入现有 `channel.rawClient` 提供应用身份。
+- 包的 `FeishuTaskBridgeRuntime` 负责注册、订阅、任务上下文、结果和任务状态。
+- `src/task/bridge.ts` 仅适配权限检查、持久化执行领取、已有 `RunExecutor`/并发池和会话目录。
+- AAMP 的客户端接口由进程内适配器实现；不申请邮箱，不连接 AAMP，不启动另一个 agent 服务。
+- 每个任务使用 `task:<GUID>` 会话和当前 profile 的默认工作目录，不与群聊天串会话。
+
+## 启用
+
+1. 在开放平台打开**当前 bridge 已绑定的应用**，保留原聊天权限/事件。
+   开通 `task:task:read`、`task:task:write`，订阅 `task.task.update_user_access_v2`，
+   并发布权限/事件变更。任务智能体能力如果尚未对应用开放，需要先由平台开通。
+2. 确认当前 profile 的 `workspaces.default` 是实际允许执行的目录。
+3. 仅在现有配置文件的 `profiles.<当前 profile>` 内新增：
+
+   ```json
+   "task": { "enabled": true }
+   ```
+
+   不要用这段替换完整配置、账户或其他 profile。默认是 `false`。
+   **显式启用会授权 bridge 使用现有应用调用任务智能体注册与任务订阅 API**；
+   不创建新应用，不重新绑定，不更换凭据，也不自动申请用户 OAuth。
+4. 部署已构建的代码后，按原有方式重启该 profile（进行中的运行会中断）。
+   `/task` 查看就绪状态。注册/订阅失败时保留真实错误，聊天入口仍可用。
+5. 由应用 owner 或当前 profile 允许的用户新建一个普通文字任务，把现有机器人设为负责人。
+   结果回到任务评论/交付物，任务状态由包回写。以真实任务的执行与交付为验收，不能只看注册成功。
+
+`/task stop <GUID>` 可以中断运行；删除、完成或移除机器人负责人也会停止对应本机运行。
+`/task` 和 `/task stop` 都沿用 owner/admin 管理权限。
+
+## 当前范围与故障恢复
+
+当前适配器只执行新建、待执行、明确分配给本应用的普通文字任务。
+附件、定时/重复任务和评论续跑尚未接入；原包的这些扩展能力不代表本机适配器已支持。
+并发池无空位、执行失败/中断或缺少输入会进入待确认，不冒充完成。
+
+`profiles/<profile>/task-agent/claims.json` 在派发前原子落盘，保证同一任务 GUID 不自动重跑，
+包括重连、重复事件、进程崩溃和第三方包的短期去重记录过期。
+执行已领取但中途失败时，检查实际本机副作用后新建任务重试；不要批量删除领取记录触发重放。
+包的运行记录同目录存储，文件权限为 `0600`。损坏或无法持久化时拒绝执行。
+
+## 更新与发布
+
+主 bridge 的改动集中在独立任务模块、配置字段和连接生命周期接线；保留现有聊天实现。
+第三方包精确锁版本，通过 `pnpm.patchedDependencies` 保留可复核的小补丁：
+SDK 客户端注入、可等待的事件派发、失败信封检查、串行状态落盘、失败不误标完成。
+补丁随仓库保存，不直接修改用户的全局包。
+
+传递依赖的安全修复通过锁文件与有界 overrides 固定；SDK 的 `qs`/`protobufjs` 和
+AAMP 包携带但本入口不使用的 `nodemailer` 不能重新落回审计已报告的问题版本。
+
+构建时把补丁后的任务模块内联到 CLI；SDK/AAMP 协议依赖显式声明，避免 npm 安装后的
+模块路径或 CommonJS/ESM 问题。进程内适配器不创建 AAMP 客户端。
+
+后续 bridge 上游更新仍可合并，但不能保证零冲突。升级任务依赖时必须重新验证补丁和以下检查：
+
+```bash
+pnpm install --frozen-lockfile
+pnpm exec vitest run tests/unit/task tests/integration/bot/task-bridge.test.ts
+pnpm typecheck
+pnpm build
+node dist/cli.js --help
+```
+
+还需运行聊天回归与真实任务验证；构建、mock 测试和应用注册均不等同于实际接入完成。

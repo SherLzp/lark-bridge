@@ -4,6 +4,8 @@
 
 [English README](./README.md)
 
+已有机器人接入飞书任务：[复用 Task Agent 的配置与更新说明](./docs/task-agent.md)。不新建应用，不启动第二条长连接。
+
 关于能实现的效果，详情可以阅读[飞书文档](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)
 
 ## 主要功能

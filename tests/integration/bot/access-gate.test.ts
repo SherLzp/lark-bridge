@@ -1,7 +1,8 @@
 import { mkdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { TaskBridge } from '../../../src/task/bridge';
 import type { CommentEvent, NormalizedMessage } from '@larksuite/channel';
 import { handleCommentMention } from '../../../src/bot/comments';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands';
@@ -22,6 +23,21 @@ afterEach(async () => {
 });
 
 describe('unified access gates', () => {
+  it.each(['ou_owner', 'ou_other'])('gates task stop for %s using the existing admin policy', async (senderId) => {
+    const root = await makeRoot();
+    const channel = createFakeChannel();
+    const controls = makeControls({ owner: 'ou_owner', defaultWorkspace: root });
+    const stop = vi.fn(async () => true);
+    controls.task = { stop } as unknown as TaskBridge;
+    const ctx = commandContext({
+      channel, controls, senderId, content: '/task stop task-guid',
+      sessions: new SessionStore(join(root, 'sessions.json')),
+      workspaces: new WorkspaceStore(join(root, 'workspaces.json')),
+    });
+    expect(await tryHandleCommand(ctx)).toBe(true);
+    if (senderId === 'ou_owner') expect(stop).toHaveBeenCalledWith('task-guid');
+    else expect(stop).not.toHaveBeenCalled();
+  });
   it('lets the runtime owner run admin commands even when admins is empty', async () => {
     const root = await makeRoot();
     const channel = createFakeChannel();

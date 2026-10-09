@@ -15,6 +15,15 @@ const app = {
   tenant: 'feishu' as const,
 };
 
+describe('task integration opt-in', () => {
+  it('defaults off and requires an explicit boolean true', () => {
+    const profile = createDefaultProfileConfig({ agentKind: 'claude', accounts: { app } });
+    expect(profile.task).toEqual({ enabled: false });
+    expect(normalizeProfileConfig({ ...profile, task: { enabled: true } }).task.enabled).toBe(true);
+    expect(normalizeProfileConfig({ ...profile, task: { enabled: 'true' } }).task.enabled).toBe(false);
+  });
+});
+
 describe('profile schema', () => {
   it('defaults Claude sandbox to danger-full-access through canonical permissions', () => {
     const cfg = createDefaultProfileConfig({

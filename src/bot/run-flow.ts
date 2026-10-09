@@ -35,6 +35,7 @@ export interface StartRunFlowInput {
   executor: RunExecutor;
   now: number;
   stopGraceMs?: number;
+  nowait?: boolean;
   observability?: {
     profile: string;
     agent: string;
@@ -154,6 +155,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
               .filter((path): path is string => Boolean(path))
           : undefined,
       stopGraceMs: input.stopGraceMs,
+      nowait: input.nowait,
       observability: input.observability,
     });
   } catch (err) {

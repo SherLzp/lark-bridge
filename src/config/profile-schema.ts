@@ -164,6 +164,8 @@ export interface ProfileConfig {
   comments: CommentConfig;
   /** In-meeting agent settings. See {@link MeetingConfig}. */
   meeting: MeetingConfig;
+  /** Reuse the Task Agent package on the existing channel. Opt-in registers this app. */
+  task: { enabled: boolean };
   larkCli: LarkCliConfig;
 }
 
@@ -242,6 +244,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
     meeting?: unknown;
+    task?: { enabled?: unknown };
     larkCli?: unknown;
   };
 
@@ -294,6 +297,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     },
     comments,
     meeting,
+    task: { enabled: raw.task?.enabled === true },
     larkCli,
   };
 }

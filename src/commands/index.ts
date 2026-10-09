@@ -85,6 +85,7 @@ import { isMeetingNo } from '../meeting/api';
 import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
 import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
+import type { TaskBridge } from '../task/bridge';
 
 export interface Controls {
   profile: string;
@@ -112,6 +113,7 @@ export interface Controls {
   /** In-meeting agent manager; present only while the channel is connected and
    * `meeting.enabled` is on. Late-bound by startChannel. */
   meeting?: MeetingManager;
+  task?: TaskBridge;
 }
 
 export interface CommandContext {
@@ -186,6 +188,7 @@ const handlers: Record<string, Handler> = {
   '/invite': handleInvite,
   '/remove': handleRemove,
   '/meeting': handleMeeting,
+  '/task': handleTask,
 };
 
 /**
@@ -207,10 +210,29 @@ const ADMIN_COMMANDS = new Set([
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
+  '/task',
 ]);
 
 function isAdminCommand(cmd: string): boolean {
   return ADMIN_COMMANDS.has(cmd.startsWith('/') ? cmd : `/${cmd}`);
+}
+
+async function handleTask(args: string, ctx: CommandContext): Promise<void> {
+  const manager = ctx.controls.task;
+  if (!manager) {
+    await reply(ctx, '任务接入未启用。需先为现有应用开通任务权限和事件，再在当前 profile 设置 task.enabled=true 并重启。');
+    return;
+  }
+  const [action, guid] = args.trim().split(/\s+/);
+  if (action === 'stop' && guid) {
+    await reply(ctx, await manager.stop(guid) ? '已中断任务。' : '该任务没有正在执行的本机运行。');
+    return;
+  }
+  if (!action || action === 'status') {
+    await reply(ctx, manager.status());
+    return;
+  }
+  await reply(ctx, '用法：`/task` · `/task status` · `/task stop <任务 GUID>`');
 }
 
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {

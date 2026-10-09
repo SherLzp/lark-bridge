@@ -17,7 +17,8 @@ import {
 } from './fingerprint';
 
 export interface ScopeContext {
-  source: 'im' | 'card' | 'comment' | 'meeting';
+  source: 'im' | 'card' | 'comment' | 'meeting' | 'task';
+  taskGuid?: string;
   chatId?: string;
   threadId?: string;
   actorId: string;
@@ -116,6 +117,7 @@ export function evaluateRunPolicy(input: RunPolicyInput): RunPolicyResult {
   );
   const resourceDigest = resourceScopeDigest({
     source: input.scope.source,
+    taskGuid: input.scope.taskGuid,
     chatId: input.scope.chatId,
     threadId: input.scope.threadId,
     commentScopeId: input.scope.commentScopeId,

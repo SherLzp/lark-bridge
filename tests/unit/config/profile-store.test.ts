@@ -27,6 +27,13 @@ async function tmpRoot(): Promise<string> {
 }
 
 describe('profile store canonical serialization', () => {
+  it('preserves task opt-in when config is saved and loaded', async () => {
+    const root = await tmpRoot();
+    const profile = createDefaultProfileConfig({ agentKind: 'claude', accounts: { app } });
+    profile.task.enabled = true;
+    await saveRootConfig(createRootConfig('task-test', profile), join(root, 'config.json'));
+    expect((await loadRootConfig(join(root, 'config.json')))?.profiles['task-test']?.task).toEqual({ enabled: true });
+  });
   it('saves stored root and profile config without unknown root fields or runtime-only profile fields', async () => {
     const root = await tmpRoot();
     const configPath = join(root, 'config.json');
