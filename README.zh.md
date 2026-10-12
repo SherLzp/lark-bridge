@@ -149,6 +149,9 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/resume` | 恢复同 agent、工作目录、权限模式兼容的历史会话 |
 | `/status` | 查看 profile、agent、工作目录、会话、lark-cli 身份和运行状态 |
 | `/config` | 调整展示偏好、访问控制和 lark-cli 身份策略 |
+| `/model` | 查看当前模型和 Codex 可选模型、每个模型的思考程度 |
+| `/model <模型名> [思考程度]` | 切换本群/私聊模型；下一条消息生效，不重启 |
+| `/model default` | 清除本对话覆盖，跟随账号默认 |
 | `/invite user @某人` | 允许用户私聊使用 bot |
 | `/invite admin @某人` | 添加访问控制管理员 |
 | `/invite group` | 允许当前群使用 bot |
@@ -177,6 +180,8 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 长任务的 COT 过程每 60 秒记录运行时长、最近收到的执行事件及其 UTC 时间；连续 120 秒没有执行事件时明确显示“暂无新进展”，不会因此中断任务。计时刷新不是新的执行活动，也不代表业务结果已验证。进度同步失败会自动切换到一条可编辑的 Markdown 富文本进度消息，沿用原回复位置；创建使用固定 UUID 去重，后续完整覆盖更新，不重放投递结果不明的 COT 增量。网络失败最多尝试 4 次（重试间隔 1/3/10 秒），权限或参数明确拒绝不重试；连续失败耗尽后停止自动尝试，最终结果仍独立发送。旧过程消息不再更新，接续消息只显示最近状态与进度片段，不补造丢失的历史；Codex 明确标记的 commentary 会及时转发，不缓存到下一次工具调用。
 
 Codex 明确标记的 commentary（完整阶段进展、确认问题）会独立实时回复到原聊天／话题，不依赖 COT 面板或其恢复状态。独立进度和恢复进度与结束答复一样使用原生 `post` 消息的 `md` 元素，交由飞书渲染加粗、列表、代码和链接；不会把 Markdown 当成 `text` 消息原样展示，也不通过改写 Agent 原文来修复格式。发送使用固定 UUID 做有界重试；只有拿到消息回执后，才从最终／中断回复的积压文本中移除该段，失败时保留未确认送达的部分。思考摘要和没有明确阶段标记的旧协议文本不走这条独立出口。
+
+`/model` 仅管理员可用，从当前工作目录下的 Codex `model/list` 读取可选模型与思考程度，不使用写死的 GPT 列表；隐藏模型不展示。示例：`/model gpt-6-astra xhigh`。省略思考程度时使用目录中该模型的默认值；保留 `gpt6`、`ds` 别名（`ds` 默认 `max`）以及 `/model <slug> <provider> [effort]` 旧语法。已有外部 provider 别名在 provider 已配置且本地 `models.json` 有元数据时也会列出。模型名、provider 或思考程度无效，以及目录读取失败时，都保留当前设置。读取目录不启动推理，不清空历史，不中断运行中的任务。
 
 按群独立路由可在当前 profile 的 `preferences.chatModelOverrides[chat_id]` 配置 `model`、`modelProvider` 和可选 `reasoningEffort`。这是管理员配置；provider 名引用现有 Codex 用户配置，不保存密钥。未绑定的群保留原模型设置；显式绑定无效或原生 Codex 返回的选择不匹配时拒绝运行，不退回订阅模型。可选 `modelCatalog` 指向描述该模型的 Codex 模型目录 JSON（`model_catalog_json`）：缺省时 Codex 会把未知 slug 按 272k/95% 兜底，长会话因此被判定超限，并用**上一个模型**做压缩，新 provider 会拒绝该模型名。
 

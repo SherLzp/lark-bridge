@@ -149,6 +149,9 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/resume` | Resume compatible history for the same agent, working directory, and permission mode |
 | `/status` | Show profile, agent, working directory, session, lark-cli identity, and run state |
 | `/config` | Adjust presentation preferences, access settings, and lark-cli identity policy |
+| `/model` | List the current model, available Codex models and their reasoning efforts |
+| `/model <model> [effort]` | Switch this chat; effective on the next message without restarting |
+| `/model default` | Clear this chat override and follow account defaults |
 | `/invite user @name` | Allow a user to use the bot in DMs |
 | `/invite admin @name` | Add an access-control admin |
 | `/invite group` | Allow the current group to use the bot |
@@ -258,6 +261,10 @@ To let other people or groups in, add them to one of three lists:
 | **Admins** | who can change settings, and use the bot in any group | `/invite admin @them` | `/remove admin @them` |
 
 > `/invite` and `/remove` can only be run by **you (the creator) and admins**. The `@` in the command points at the *target person* (not the bot) — the bot resolves the mention to their identity, so you never deal with raw IDs.
+
+
+`/model` is admin-only and reads Codex's native `model/list` in the current workspace, including each visible model's supported/default reasoning efforts. Example: `/model gpt-6-astra xhigh`. Omitting effort selects the model's catalog default. Existing `gpt6` / `ds` aliases (`ds` defaults to `max`) and `/model <slug> <provider> [effort]` remain supported. External-provider aliases also appear when their provider is configured and local `models.json` metadata is available. Invalid selections or discovery failures leave settings unchanged. Discovery starts no inference; switching preserves history and does not interrupt active tasks.
+
 
 ### Two identities that bypass everything
 

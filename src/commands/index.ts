@@ -11,6 +11,7 @@ import {
   normalizeModelSelection,
   supportedModels,
   type ModelRoute,
+  type AgentModelCatalog,
 } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -988,10 +989,12 @@ const MODEL_ROUTE_ALIASES: Record<string, ModelRoute> = {
 
 const MODEL_USAGE = [
   '用法:',
-  '- `/model` 查看本对话当前的模型',
-  '- `/model gpt6` → `gpt-6-astra`(hybrid)',
+  '- `/model` 查看当前模型、所有可选模型及思考程度',
+  '- `/model <模型名> <思考程度>`，例如 `/model gpt-6-astra xhigh`',
+  '- `/model gpt6` → `gpt-6-astra`',
   '- `/model ds` → `deepseek-flash`(deepseek_native · max)',
-  '- `/model <slug> <provider> [effort]` 任意 Codex 模型组合',
+  '- `/model <模型名>` 使用该模型的默认思考程度',
+  '- `/model <slug> <provider> [effort]` 兼容原有 provider 写法',
   '- `/model default` 恢复账号默认',
   '',
   '路由按 chat(群/私聊)保存,对本对话的后续消息立即生效,不需要重启 bridge。',
@@ -1003,36 +1006,54 @@ export type ParsedModelRoute =
   | { action: 'set'; route: ModelRoute }
   | { action: 'error'; message: string };
 
-export function parseModelRouteArgs(args: string): ParsedModelRoute {
+export function parseModelRouteArgs(args: string, catalog: AgentModelCatalog): ParsedModelRoute {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return { action: 'show' };
-  if (tokens.length === 1) {
-    const token = tokens[0]!;
-    if (token.toLowerCase() === 'default') return { action: 'clear' };
-    const alias = MODEL_ROUTE_ALIASES[token.toLowerCase()];
-    if (!alias) {
-      return {
-        action: 'error',
-        message: `未知模型「${token}」。可用别名:${Object.keys(MODEL_ROUTE_ALIASES).join(', ')},或用 \`/model <slug> <provider> [effort]\`。`,
-      };
-    }
-    return { action: 'set', route: { ...alias } };
+  if (tokens.length === 1 && tokens[0]!.toLowerCase() === 'default') return { action: 'clear' };
+  if (tokens.length > 3) return { action: 'error', message: '参数太多，请使用 `/model <模型名> <思考程度>`。' };
+  const [name, second, third] = tokens;
+  const alias = Object.hasOwn(MODEL_ROUTE_ALIASES, name!.toLowerCase())
+    ? MODEL_ROUTE_ALIASES[name!.toLowerCase()] : undefined;
+  const model = catalog.models.find((entry) => entry.model === (alias?.model ?? name));
+  if (!model) return { action: 'error', message: `未知模型「${name}」。发送 \`/model\` 查看可选模型。` };
+  const explicitProvider = tokens.length === 3 || (second !== undefined && catalog.providers.includes(second));
+  const modelProvider = explicitProvider ? second! : model.modelProvider;
+  if (!catalog.providers.includes(modelProvider)) {
+    return { action: 'error', message: `未配置 provider「${modelProvider}」，未修改当前模型。` };
   }
-  if (tokens.length > 3) {
-    return { action: 'error', message: '参数太多:最多 `<slug> <provider> [effort]` 三个。' };
+  const reasoningEffort = (explicitProvider ? third : second)
+    ?? alias?.reasoningEffort ?? model.defaultEffort;
+  if (!model.efforts.includes(reasoningEffort)) {
+    return { action: 'error', message: `模型 \`${model.model}\` 不支持思考程度「${reasoningEffort}」。可选：${model.efforts.join(' / ')}。` };
   }
-  const [model, modelProvider, reasoningEffort] = tokens as [string, string, string?];
-  return {
-    action: 'set',
-    route: { model, modelProvider, ...(reasoningEffort ? { reasoningEffort } : {}) },
-  };
+  return { action: 'set', route: { model: model.model, modelProvider, reasoningEffort,
+    ...(model.modelCatalog ? { modelCatalog: model.modelCatalog } : {}) } };
 }
 
-/** Codex reads model metadata from its catalog; a routed chat needs it too. */
-function defaultCodexModelCatalog(profile: ProfileConfig): string | undefined {
-  const home = profile.codex?.codexHome ?? join(homedir(), '.codex');
-  const catalog = join(home, 'models.json');
-  return existsSync(catalog) ? catalog : undefined;
+async function loadModelCatalog(ctx: CommandContext): Promise<AgentModelCatalog> {
+  const profile = ctx.controls.profileConfig;
+  const stateDir = resolveAppPaths({
+    rootDir: dirname(ctx.controls.configPath), profile: ctx.controls.profile,
+  }).profileDir;
+  const catalog = await ctx.agent.listModels!(effectiveWorkspaceCwd(ctx) ?? process.cwd());
+  // Existing external-provider aliases use their own local metadata, not OpenAI's list.
+  const home = profile.codex?.codexHome ?? (profile.codex?.inheritCodexHome === false
+    ? join(stateDir, 'codex-home') : process.env.CODEX_HOME ?? join(homedir(), '.codex'));
+  const path = join(home, 'models.json');
+  if (!existsSync(path)) return catalog;
+  const local = JSON.parse(await readFile(path, 'utf8'));
+  for (const route of Object.values(MODEL_ROUTE_ALIASES)) {
+    if (catalog.models.some((model) => model.model === route.model)
+      || !catalog.providers.includes(route.modelProvider!)) continue;
+    const metadata = local.models?.find((model: { slug: string }) => model.slug === route.model);
+    if (!metadata || metadata.visibility === 'hide') continue;
+    const efforts = metadata.supported_reasoning_levels?.map((entry: { effort: string }) => entry.effort);
+    if (!Array.isArray(efforts) || !efforts.every((effort) => typeof effort === 'string')
+      || !efforts.includes(metadata.default_reasoning_level)) continue;
+    catalog.models.push({ model: route.model!, modelProvider: route.modelProvider!,
+      efforts, defaultEffort: metadata.default_reasoning_level, modelCatalog: path });
+  }
+  return catalog;
 }
 
 function describeModelRoute(ctx: CommandContext, route: ModelRoute | undefined): string {
@@ -1049,12 +1070,28 @@ function describeModelRoute(ctx: CommandContext, route: ModelRoute | undefined):
 
 async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   const chatId = ctx.msg.chatId;
+  if (ctx.controls.profileConfig.agentKind !== 'codex' || !ctx.agent.listModels) {
+    await reply(ctx, '此模型选择命令仅适用于 Codex；当前 agent 请使用 `/config`。');
+    return;
+  }
+  let catalog: AgentModelCatalog = { models: [], providers: [] };
+  if (args.trim().toLowerCase() !== 'default') {
+    try {
+      catalog = await loadModelCatalog(ctx);
+    } catch {
+      await reply(ctx, '❌ 暂时无法读取 Codex 模型目录，请稍后重试；当前模型未改变。');
+      return;
+    }
+  }
+  // Discovery is asynchronous; use the latest live preferences before saving.
   const preferences = ctx.controls.profileConfig.preferences;
   const overrides = preferences.chatModelOverrides ?? {};
-  const parsed = parseModelRouteArgs(args);
+  const parsed = parseModelRouteArgs(args, catalog);
 
   if (parsed.action === 'show') {
-    await reply(ctx, `${describeModelRoute(ctx, overrides[chatId])}\n\n${MODEL_USAGE}`);
+    const choices = catalog.models.map((model) =>
+      `- \`${model.model}\`：${model.efforts.join(' / ')}（默认 ${model.defaultEffort}）`);
+    await reply(ctx, `${describeModelRoute(ctx, overrides[chatId])}\n\n可选模型与思考程度：\n${choices.join('\n')}\n\n${MODEL_USAGE}`);
     return;
   }
   if (parsed.action === 'error') {
@@ -1066,18 +1103,7 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   if (parsed.action === 'clear') {
     delete nextOverrides[chatId];
   } else {
-    const { model, modelProvider, reasoningEffort } = parsed.route;
-    if (!model || !modelProvider) {
-      await reply(ctx, `❌ 模型和 provider 都不能为空。\n\n${MODEL_USAGE}`);
-      return;
-    }
-    const catalog = defaultCodexModelCatalog(ctx.controls.profileConfig);
-    nextOverrides[chatId] = {
-      model,
-      modelProvider,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      ...(catalog ? { modelCatalog: catalog } : {}),
-    };
+    nextOverrides[chatId] = { ...parsed.route, model: parsed.route.model!, modelProvider: parsed.route.modelProvider! };
   }
 
   // Keep the key present even when empty: `savePreferencesConfig` merges the

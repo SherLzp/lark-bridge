@@ -1,3 +1,4 @@
+import { readCodexModelCatalog } from './model-catalog';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { join } from 'node:path';
@@ -86,6 +87,12 @@ export class CodexAdapter implements AgentAdapter {
         availability.diagnostic,
       );
     }
+  }
+
+  listModels(cwd: string) {
+    return readCodexModelCatalog({ binaryPath: this.binary,
+      codexHome: this.codexHome, inheritCodexHome: this.inheritCodexHome },
+    cwd, this.profileStateDir);
   }
 
   run(opts: AgentRunOptions): AgentRun {

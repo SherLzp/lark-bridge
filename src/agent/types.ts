@@ -1,3 +1,4 @@
+import type { AgentModelCatalog } from './models';
 import type { AgentAvailability } from './preflight';
 import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissions';
 
@@ -87,6 +88,8 @@ export interface AgentAdapter {
   isAvailable(): Promise<boolean>;
   checkAvailability?(): Promise<AgentAvailability>;
   prepareRun?(opts: AgentRunOptions): Promise<void>;
+  /** Discover native model/effort choices without starting an inference. */
+  listModels?(cwd: string): Promise<AgentModelCatalog>;
   run(opts: AgentRunOptions): AgentRun;
   /**
    * Late-bound identity injection: the adapter is constructed before the

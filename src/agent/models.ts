@@ -127,3 +127,16 @@ export function modelRouteNotice(
     : `本会话由运营配置固定路由到「${route.model}」(${route.modelProvider})。`) +
     '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。';
 }
+
+/** Native model-selector metadata exposed by an adapter, without provider secrets. */
+export interface AgentModelChoice extends ModelRoute {
+  model: string;
+  modelProvider: string;
+  efforts: string[];
+  defaultEffort: string;
+}
+
+export interface AgentModelCatalog {
+  models: AgentModelChoice[];
+  providers: string[];
+}
