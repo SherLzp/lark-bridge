@@ -292,7 +292,7 @@ describe('COT event mapping', () => {
     const contents = (type: string) => client.events.filter(e => e.event_type === type)
       .map(e => JSON.parse(e.content));
     expect(contents('TEXT_MESSAGE_CONTENT').map(e => e.delta)).toEqual(['开始核对。', '核对完成。']);
-    expect(contents('STEP_STARTED').map(e => e.stepName)).toEqual(['执行中']);
+    expect(contents('STEP_STARTED').map(e => e.stepName)).toEqual(['执行中', '执行进度']);
     expect(new Set(contents('TEXT_MESSAGE_START').map(e => e.messageId)).size).toBe(2);
     const starts = contents('REASONING_MESSAGE_START').map(e => e.messageId);
     if (detail === 'brief') {
@@ -369,6 +369,8 @@ describe('COT event mapping', () => {
     expect(client.events.map((event) => event.event_type)).toContain(
       'REASONING_MESSAGE_CONTENT',
     );
+    const types = client.events.map(event => event.event_type);
+    expect(types.indexOf('STEP_FINISHED')).toBeLessThan(types.indexOf('REASONING_START'));
     expect(client.events.map((event) => event.event_type)).not.toContain(
       'TOOL_CALL_START',
     );

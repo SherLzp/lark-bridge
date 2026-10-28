@@ -514,6 +514,8 @@ export async function consumeCotEvents(
   opts: { detail: CotMessagesMode; showTools?: boolean; onStatus?: (snapshot: string) => void },
 ): Promise<void> {
   let reasoningOpen = false;
+  let initialStepOpen = true;
+  let textStepOpen = false;
   let textMessageOpen = false;
   let textMessageIndex = 0;
   let textMessageId: string | undefined;
@@ -522,15 +524,25 @@ export async function consumeCotEvents(
   let reasoningMessageIndex = 0;
   let reasoningBlockId: string | undefined;
   let latestProgress = '';
+  const textStep = { stepId: `step-process-${publisher.runId}`, stepName: '执行进度' };
 
   function closeStatus(): void {
+    if (!initialStepOpen) return;
+    initialStepOpen = false;
     publisher.enqueue('STEP_FINISHED', {stepId: `step-execution-${publisher.runId}`, stepName: '执行中'});
+  }
+
+  function closeTextStep(): void {
+    if (textStepOpen) publisher.enqueue('STEP_FINISHED', textStep);
+    textStepOpen = false;
   }
 
   try {
     opts.onStatus?.('执行中。');
     for await (const evt of events) {
       if (evt.type === 'system' || evt.type === 'usage') continue;
+      // Keep the pre-quiet-mode framing: end the initial step before agent content.
+      closeStatus();
       if (evt.type === 'thinking') {
         closeTextIfNeeded();
         if (opts.detail !== 'detailed') continue;
@@ -596,6 +608,10 @@ export async function consumeCotEvents(
         latestProgress = ((textMessageOpen ? latestProgress : '') + evt.delta).slice(-1500);
         opts.onStatus?.(`执行中。\n\n${latestProgress}`);
         closeReasoningIfNeeded();
+        if (!textStepOpen) {
+          textStepOpen = true;
+          publisher.enqueue('STEP_STARTED', textStep);
+        }
         if (!textMessageOpen) {
           textMessageOpen = true;
           textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
@@ -612,6 +628,7 @@ export async function consumeCotEvents(
         closeStatus();
         closeReasoningIfNeeded();
         closeTextIfNeeded();
+        closeTextStep();
         if (evt.type === 'error') {
           publisher.enqueue('RUN_ERROR', { message: evt.message, code: evt.terminationReason ?? 'error' });
           await publisher.finish('error');
@@ -629,11 +646,15 @@ export async function consumeCotEvents(
     }
     closeReasoningIfNeeded();
     closeTextIfNeeded();
+    closeTextStep();
     closeStatus();
     publisher.enqueue('RUN_ERROR', {message: '执行流已结束，但未收到任务结束确认。', code: 'missing_terminal'});
     await publisher.finish('error');
   } catch (err) {
     closeStatus();
+    closeReasoningIfNeeded();
+    closeTextIfNeeded();
+    closeTextStep();
     log.warn('cot', 'consume-failed', { err: err instanceof Error ? err.message : String(err) });
     publisher.enqueue('RUN_ERROR', {message: '执行事件流中断，任务未确认完成。', code: 'stream_error'});
     await publisher.finish('error');
