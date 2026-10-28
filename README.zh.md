@@ -373,6 +373,13 @@ export default createAdapter;
 
 ### Codex 响应流断开后的恢复
 
+恢复及续跑前的历史检查使用 `thread/read` 元数据和 `thread/turns/list` 的
+`itemsView: notLoaded` 分页，遍历全部轮次的错误；续跑使用 `excludeTurns: true`，
+避免大型工具输出触发整段历史加载超时。取回已完成答复时只读最新一轮的 `summary`，
+该视图保留末条 Agent 消息原文、不加载工具输出，并仍检查最终答复的 phase。
+需要支持上述分页接口的 Codex（已验证 0.163.0）；接口错误、分页不完整或游标重复时
+停止，不跳过安全检查，不清空会话，也不增加请求超时。
+
 app-server adapter 不干预 Codex 自带重试，只在确认 turn 因传输错误失败后，在原 thread、provider 和 model 内最多额外恢复两次，间隔 1、3 秒。每次先回读历史：已完成则取回结果，仍在执行则继续监听；只有原 turn 确认为传输失败且 thread 已静止（`idle` 或 Codex 失败后的 `systemError`），才发送核对已完成操作、继续未完成工作的恢复指令，不重发原始任务或附件。失败 turn 中未经确认的最终答复不作为完成结果发送。未知错误、模型过载、额度、身份／权限错误及安全停止不走此恢复路径；停止或新消息触发中断时取消待执行恢复。历史无法核对、thread／turn 改变时停止；连续断流耗尽后仍显示真实失败。恢复次数按整个 bridge run 计算（包括原生 goal 后续 turn），不会新建 goal 或改变正常完成行为。
 
 Codex 0.159.2 会把部分响应体传输异常标成 `codexErrorInfo: "other"`；兼容判断只匹配该运行时异常的固定前缀，不扫描用户或 Agent 的对话内容，优先使用结构化传输错误类型。参见 [OpenAI Docs：App Server](https://developers.openai.com/codex/app-server)。代码更新后，常驻 bridge 需重启才会加载。

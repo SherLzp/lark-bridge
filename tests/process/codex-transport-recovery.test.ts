@@ -36,7 +36,8 @@ describe('Codex transport recovery', () => {
       const starts = record.requests.filter((request: { method: string }) => request.method === 'turn/start');
       expect(starts).toHaveLength(2);
       expect(record.requests.map((request: { method: string }) => request.method))
-        .toEqual(['initialize', 'initialized', 'thread/start', 'turn/start', 'thread/read', 'turn/start']);
+        .toEqual(['initialize', 'initialized', 'thread/start', 'turn/start', 'thread/read', 'thread/turns/list', 'turn/start']);
+      expect(record.requests.find((request: { method: string }) => request.method === 'thread/read').params.includeTurns).not.toBe(true);
       expect(starts[1].params).toMatchObject({ threadId: 'thread-1', model: 'gpt-6.1-sol', effort: 'max' });
       expect(starts[1].params.clientUserMessageId).not.toBe(starts[0].params.clientUserMessageId);
       expect(starts[1].params.input[0].text).not.toContain('perform the requested action once');
@@ -118,7 +119,7 @@ describe('Codex transport recovery', () => {
     } finally { await run.stop(); }
   });
 
-  it.each(['incomplete', 'wrongThread', 'wrongTurn', 'readError', 'notIdle', 'notLoaded'])(
+  it.each(['incomplete', 'wrongThread', 'wrongTurn', 'readError', 'notIdle', 'notLoaded', 'changedCompleted'])(
     'fails closed when recovery history is %s', async (history) => {
       const fake = await createTransportServer(transportError, 1, { history });
       const run = adapterRun(fake);
@@ -265,22 +266,24 @@ rl.on('line', line => {
     thread: { id: 'thread-1' }, model: message.params.model, modelProvider: message.params.modelProvider,
     reasoningEffort: message.params.config?.model_reasoning_effort,
   } });
-  else if (message.method === 'thread/read') {
+  else if (message.method === 'thread/read' || message.method === 'thread/turns/list') {
+    if (message.params.includeTurns || message.params.itemsView === 'full') return send({id:message.id,error:{code:-32000,message:'full history hydration is too slow'}});
     if (options.history === 'readError') return send({ id: message.id, error: { code: -32000, message: 'history unavailable' } });
     let turn = savedTurn;
     let status = 'idle';
     let turns;
     if (options.history === 'wrongTurn') turn = { ...turn, id: 'unrelated-turn' };
     if (options.history === 'quota') turn = { ...turn, error: { message: 'quota exhausted', codexErrorInfo: 'usageLimitExceeded' } };
-    if (options.history === 'completed') turn = { ...turn, status: 'completed', error: null,
+    if (options.history === 'completed' || options.history === 'changedCompleted') turn = { ...turn, status: 'completed', error: null,
       items: [{ id: 'saved-final', type: 'agentMessage', phase: 'final_answer', text: 'saved completed result' }] };
+    if (options.history === 'changedCompleted' && message.params.itemsView === 'summary') turn = {...turn,id:'unrelated-turn'};
     if (options.history === 'notIdle') status = 'active';
     if (options.history === 'notLoaded') status = 'notLoaded';
     if (options.history === 'systemError') status = 'systemError';
     if (options.history === 'active') {
       turn = { ...turn, status: 'inProgress', error: null };
       status = 'active';
-      setTimeout(() => {
+      if (message.method === 'thread/turns/list') setTimeout(() => {
         const final = { id: 'active-final', type: 'agentMessage', phase: 'final_answer', text: 'existing active result' };
         send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: turn.id, item: final } });
         send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { ...turn, status: 'completed', items: [final] } } });
@@ -290,9 +293,10 @@ rl.on('line', line => {
     if (options.history === 'incomplete') turns = null;
     if (options.history === 'safety') turns.unshift({ id: 'blocked-turn', status: 'failed', items: [],
       error: { message: 'provider safety stop', codexErrorInfo: 'misalignmentPolicyViolation' } });
-    send({ id: message.id, result: { thread: { id: options.history === 'wrongThread' ? 'unrelated-thread' : 'thread-1',
-      status: { type: status }, turns } } });
-    if (options.savedGoal) setTimeout(() => {
+    send({ id: message.id, result: message.method === 'thread/read'
+      ? {thread:{id:options.history === 'wrongThread' ? 'unrelated-thread' : 'thread-1',status:{type:status},turns:[]}}
+      : {data:turns?.toReversed().map(t=>message.params.itemsView === 'notLoaded' ? {...t,items:[]} : t) ?? null,nextCursor:null} });
+    if (options.savedGoal && message.params.itemsView === 'summary') setTimeout(() => {
       const id = 'goal-native-turn';
       send({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id, status: 'inProgress' } } });
       send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: id,

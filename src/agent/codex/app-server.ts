@@ -265,14 +265,8 @@ class CodexAppServerRun implements AgentRun {
     });
     await this.notify('initialized');
     if (this.options.threadId) {
-      const response = recordValue(await this.request('thread/read', {
-        threadId: this.options.threadId, includeTurns: true,
-      }));
-      const history = recordValue(response?.thread);
-      if (!history || !Array.isArray(history.turns)) {
-        throw new Error('Codex 会话历史读取不完整，未启动续跑。');
-      }
-      const blocked = history.turns.map(recordValue).find(turn => isCodexSafetyStop(turn?.error));
+      const history = await this.readThreadHistory(this.options.threadId);
+      const blocked = history.turns.find(turn => isCodexSafetyStop(turn.error));
       if (blocked) {
         this.threadId = this.options.threadId;
         this.publish(this.translator.translate({type:'thread.started',thread_id:this.threadId}));
@@ -328,7 +322,7 @@ class CodexAppServerRun implements AgentRun {
     return {
       ...(this.options.modelProvider ? { modelProvider: this.options.modelProvider } : {}),
       ...(this.options.reasoningEffort ? { config: { model_reasoning_effort: this.options.reasoningEffort } } : {}),
-      ...(threadId ? { threadId } : {}),
+      ...(threadId ? { threadId, excludeTurns: true } : {}),
       cwd: this.options.cwd,
       runtimeWorkspaceRoots: [this.options.cwd],
       approvalPolicy: 'never',
@@ -486,16 +480,39 @@ class CodexAppServerRun implements AgentRun {
     return true;
   }
 
-  private async recoverTurn(failedTurn: Record<string, unknown>): Promise<void> {
-    const response = recordValue(await this.request('thread/read', {
-      threadId: this.threadId, includeTurns: true,
-    }));
-    if (this.terminal || this.stopRequested || !this.recoveryPending) return;
+  private async readThreadHistory(threadId: string) {
+    // Full hydration can stall on large tool output; safety checks need every turn's error, not its items.
+    const response = recordValue(await this.request('thread/read', { threadId }));
     const thread = recordValue(response?.thread);
-    if (!thread || thread.id !== this.threadId || !Array.isArray(thread.turns)) {
-      throw new Error('transport recovery history is incomplete');
-    }
-    const blocked = thread.turns.map(recordValue).find(turn => isCodexSafetyStop(turn?.error));
+    if (!thread || thread.id !== threadId) throw new Error('Codex 会话历史读取不完整，未启动续跑。');
+    const turns: Record<string, unknown>[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      if (this.terminal || this.stopRequested) throw new Error('Codex history inspection interrupted');
+      const page = recordValue(await this.request('thread/turns/list', {
+        threadId, limit: 100, sortDirection: 'desc', itemsView: 'notLoaded',
+        ...(cursor ? { cursor } : {}),
+      }));
+      if (!Array.isArray(page?.data)) throw new Error('Codex 会话历史分页不完整，未启动续跑。');
+      for (const value of page.data) {
+        const turn = recordValue(value);
+        if (!turn || !stringValue(turn.id) || !['completed', 'interrupted', 'failed', 'inProgress'].includes(String(turn.status))
+          || !('error' in turn)) throw new Error('Codex 会话历史轮次不完整，未启动续跑。');
+        turns.push(turn);
+      }
+      if (page.nextCursor === null) break;
+      cursor = stringValue(page.nextCursor);
+      if (!cursor || cursors.has(cursor)) throw new Error('Codex 会话历史分页游标无效，未启动续跑。');
+      cursors.add(cursor);
+    } while (cursor);
+    return { status: thread.status, turns: turns.reverse() };
+  }
+
+  private async recoverTurn(failedTurn: Record<string, unknown>): Promise<void> {
+    const thread = await this.readThreadHistory(this.threadId!);
+    if (this.terminal || this.stopRequested || !this.recoveryPending) return;
+    const blocked = thread.turns.find(turn => isCodexSafetyStop(turn.error));
     if (blocked) {
       this.finishTurn({ status: 'failed', error: blocked.error });
       return;
@@ -511,7 +528,15 @@ class CodexAppServerRun implements AgentRun {
       return;
     }
     if (saved.status === 'completed') {
-      const final = (Array.isArray(saved.items) ? saved.items : []).map(recordValue)
+      const page = recordValue(await this.request('thread/turns/list', {
+        threadId: this.threadId, limit: 1, sortDirection: 'desc', itemsView: 'summary',
+      }));
+      if (this.terminal || this.stopRequested || !this.recoveryPending) return;
+      const latest = recordValue(Array.isArray(page?.data) ? page.data[0] : undefined);
+      if (!latest || latest.id !== saved.id || latest.status !== 'completed' || !Array.isArray(latest.items)) {
+        throw new Error('transport recovery completed turn changed');
+      }
+      const final = latest.items.map(recordValue)
         .filter(item => item?.type === 'agentMessage' && item.phase !== 'commentary').at(-1);
       if (final) this.publish(this.translator.translate({ type: 'item.completed', item: normalizeItem(final) }));
       this.cancelRecovery();

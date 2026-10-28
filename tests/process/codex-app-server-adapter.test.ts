@@ -61,7 +61,8 @@ describe('CodexAppServerAdapter', () => {
       expect(events.at(-1)).toMatchObject({type:'error',code:'misalignment_policy_violation'});
       expect(await run.waitForExit(1000)).toBe(true);
       const record = JSON.parse(await readFile(fake.recordPath,'utf8'));
-      expect(record.requests.map((r:{method:string})=>r.method)).toEqual(['initialize','initialized','thread/read']);
+      expect(record.requests.map((r:{method:string})=>r.method))
+        .toEqual(['initialize','initialized','thread/read','thread/turns/list','thread/turns/list']);
     } finally { await run.stop(); }
   });
 
@@ -75,10 +76,33 @@ describe('CodexAppServerAdapter', () => {
       expect((await collect(it)).at(-1)).toMatchObject({type:'done'});
       await run.waitForExit(1000);
       const record=JSON.parse(await readFile(fake.recordPath,'utf8'));
-      expect(record.requests.map((r:{method:string})=>r.method).slice(0,5))
-        .toEqual(['initialize','initialized','thread/read','thread/resume','turn/start']);
+      expect(record.requests.map((r:{method:string})=>r.method).slice(0,7))
+        .toEqual(['initialize','initialized','thread/read','thread/turns/list','thread/turns/list','thread/resume','turn/start']);
+      expect(record.requests.find((r:{method:string})=>r.method==='thread/read').params.includeTurns).not.toBe(true);
+      expect(record.requests.filter((r:{method:string})=>r.method==='thread/turns/list').map((r:{params:unknown})=>r.params))
+        .toEqual([
+          {threadId:'thread-1',limit:100,sortDirection:'desc',itemsView:'notLoaded'},
+          {threadId:'thread-1',limit:100,sortDirection:'desc',itemsView:'notLoaded',cursor:'older'},
+        ]);
+      expect(record.requests.find((r:{method:string})=>r.method==='thread/resume').params.excludeTurns).toBe(true);
     } finally { await run.stop(); }
   });
+
+  it.each(['malformed', 'invalidTurn', 'cycle', 'readError', 'wrongThread'])(
+    'does not resume when paginated history is %s', async history => {
+      const fake = await createFakeAppServer(false, 'complete', false, history);
+      cleanups.push(fake.dir);
+      const run = new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
+        .run({runId:'incomplete-run',prompt:'continue',cwd:fake.dir,threadId:'thread-1'});
+      try {
+        expect((await collect(run.events[Symbol.asyncIterator]())).at(-1)).toMatchObject({type:'error'});
+        expect(await run.waitForExit(1000)).toBe(true);
+        const record=JSON.parse(await readFile(fake.recordPath,'utf8'));
+        expect(record.requests.some((r:{method:string})=>['thread/resume','turn/start'].includes(r.method))).toBe(false);
+        expect(record.requests.length).toBeLessThanOrEqual(5);
+      } finally { await run.stop(); }
+    },
+  );
 
   it('steers an active turn and streams commands, files, commentary, and final text', async () => {
     const fake = await createFakeAppServer();
@@ -179,7 +203,7 @@ async function collect(iterator: AsyncIterator<AgentEvent>): Promise<AgentEvent[
   }
 }
 
-async function createFakeAppServer(goal = false, goalEnd = 'complete', safetyBlocked = false): Promise<{
+async function createFakeAppServer(goal = false, goalEnd = 'complete', safetyBlocked = false, history = 'normal'): Promise<{
   dir: string;
   path: string;
   recordPath: string;
@@ -202,7 +226,15 @@ rl.on('line', (line) => {
   if (message.method === 'initialize') {
     send({ id: message.id, result: { userAgent: 'fake', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'linux' } });
   } else if (message.method === 'thread/read') {
-    send({ id: message.id, result: { thread: { id: 'thread-1', turns: ${safetyBlocked ? JSON.stringify([{id:'old-turn',status:'failed',error:{message:'provider stopped this conversation',codexErrorInfo:'misalignmentPolicyViolation'}}]) : '[]'} } } });
+    if (message.params.includeTurns) return send({id:message.id,error:{code:-32000,message:'full history hydration is too slow'}});
+    send({id:message.id,result:{thread:{id:${JSON.stringify(history === 'wrongThread' ? 'wrong-thread' : 'thread-1')},turns:[]}}});
+  } else if (message.method === 'thread/turns/list') {
+    if (${history === 'readError'} && message.params.cursor) return send({id:message.id,error:{code:-32000,message:'history unavailable'}});
+    const older = Boolean(message.params.cursor);
+    const data = ${history === 'malformed'} ? null : ${history === 'invalidTurn'} ? [null] : older
+      ? ${safetyBlocked ? JSON.stringify([{id:'old-turn',status:'failed',error:{message:'provider stopped this conversation',codexErrorInfo:'misalignmentPolicyViolation'}}]) : '[]'}
+      : [{id:'recent-turn',status:'completed',error:null,items:[]}];
+    send({id:message.id,result:{data,nextCursor:!older || ${history === 'cycle'} ? 'older' : null}});
   } else if (message.method === 'thread/start' || message.method === 'thread/resume') {
     send({ id: message.id, result: { thread: { id: 'thread-1' }, model: message.params.model, modelProvider: message.params.modelProvider, reasoningEffort: message.params.config?.model_reasoning_effort } });
   } else if (message.method === 'turn/start') {
