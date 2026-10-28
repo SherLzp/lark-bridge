@@ -4,7 +4,7 @@ import type { AgentEvent } from '../../../src/agent/types.js';
 import type { RunState } from '../../../src/card/run-state.js';
 
 describe('COT event mapping', () => {
-  it.each(['done', 'error', 'throw'] as const)('reports actual activity and silence, cleaning up on %s', async terminal => {
+  it.each(['done', 'error', 'throw'] as const)('keeps a single running state without heartbeat or tool chatter until %s', async terminal => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-09-14T12:00:00Z'));
     const client = new FakeCotClient();
@@ -23,24 +23,16 @@ describe('COT event mapping', () => {
     try {
       await publisher.start();
       const task = consumeCotEvents(stream(), publisher, { detail: 'brief', showTools: false });
-      await vi.advanceTimersByTimeAsync(121_000);
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
       const steps = () => client.events.filter(e => e.event_type === 'STEP_STARTED')
         .map(e => JSON.parse(e.content).stepName).join('\n');
-      expect(steps()).toContain('暂无新进展');
-      // Status clock is Tokyo time: 12:00Z is 21:00 JST.
-      expect(steps()).toContain('21:00:00 JST');
-      expect(steps()).toContain('工具调用开始');
-      expect(steps()).toContain('Read');
-      expect(steps()).toContain('进行中 1');
+      expect(steps()).toBe('执行中');
+      const countBeforeResult = client.events.length;
       events.push({ type: 'tool_result', id: 'tool', output: 'sensitive output', isError: false });
       release();
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(steps().split('\n').at(-1)).toContain('工具返回');
-      expect(steps().split('\n').at(-1)).toContain('21:02:01 JST');
-      expect(steps().split('\n').at(-1)).not.toContain('暂无新进展');
-      expect(steps()).toContain('Read：已完成');
-      expect(steps()).toContain('已返回 1');
-      expect(steps()).toContain('进行中 0');
+      expect(steps()).toBe('执行中');
+      expect(client.events).toHaveLength(countBeforeResult);
       expect(JSON.stringify(client.events)).not.toContain('sensitive output');
       if (terminal === 'throw') fail = true;
       else events.push(terminal === 'done' ? { type: 'done', terminationReason: 'normal' }
@@ -51,11 +43,12 @@ describe('COT event mapping', () => {
       await vi.advanceTimersByTimeAsync(180_000);
       expect(client.events).toHaveLength(count);
       expect(client.completed).toEqual([terminal === 'done' ? 'done' : 'error']);
+      if (terminal !== 'done') expect(client.events.some(e => e.event_type === 'RUN_ERROR')).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
     } finally { vi.useRealTimers(); }
   });
 
-  it('reports tool failures and concurrent work without exposing hidden args or output', async () => {
+  it('omits individual tool successes, failures and counters when tool details are hidden', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
       runId: 'tool-status', scope: 'oc_chat', inputPreview: 'run' });
@@ -68,14 +61,23 @@ describe('COT event mapping', () => {
       {type:'done',terminationReason:'normal'},
     ]),publisher,{detail:'detailed',showTools:false});
     const content=client.events.map(e=>JSON.parse(e.content).stepName??'').join('\n');
-    expect(content).toContain('进行中 2');
-    expect(content).toContain('command_execution：失败');
-    expect(content).toContain('已返回 2');
-    expect(content).toContain('失败 1');
-    expect(content).toContain('进行中 0');
+    expect(client.events.filter(e=>e.event_type==='STEP_STARTED').map(e=>JSON.parse(e.content).stepName))
+      .toEqual(['执行中']);
+    expect(content).not.toContain('command_execution');
+    expect(content).not.toContain('失败');
     for(const hidden of ['private-path','secret-command','private-output','private-error'])
       expect(JSON.stringify(client.events)).not.toContain(hidden);
     expect(client.events.some(e=>e.event_type.startsWith('TOOL_CALL'))).toBe(false);
+  });
+
+  it('does not call an ended stream a completed task without a terminal event', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({client,chatId:'oc_chat',originMessageId:'om_origin',
+      runId:'missing-terminal',scope:'oc_chat',inputPreview:'run'});
+    await publisher.start();
+    await consumeCotEvents(iterate([{type:'text',delta:'正在核对。'}]),publisher,{detail:'brief',showTools:false});
+    expect(client.events.some(e=>e.event_type==='RUN_ERROR')).toBe(true);
+    expect(client.completed).toEqual(['error']);
   });
 
   it('announces a continuing run on age rotation, without declaring the run finished', async () => {
@@ -182,7 +184,7 @@ describe('COT event mapping', () => {
     expect(publisher.disabled).toBe(true);
   });
 
-  it('keeps providing recovery snapshots when the COT publisher is disabled', async () => {
+  it('keeps the latest meaningful recovery snapshot without repetitive timer updates', async () => {
     vi.useFakeTimers();
     const client = new FakeCotClient();
     const onStatus = vi.fn();
@@ -199,9 +201,11 @@ describe('COT event mapping', () => {
       const task = consumeCotEvents(stream(), publisher, { detail: 'brief', onStatus });
       await vi.advanceTimersByTimeAsync(601);
       publisher.disabled = true;
+      const snapshotCount = onStatus.mock.calls.length;
       await vi.advanceTimersByTimeAsync(60_000);
       expect(onStatus).toHaveBeenCalled();
       expect(onStatus.mock.calls.at(-1)?.[0]).toContain('checking the source');
+      expect(onStatus.mock.calls.length).toBe(snapshotCount);
       release();
       await task;
     } finally { vi.useRealTimers(); }
@@ -288,6 +292,7 @@ describe('COT event mapping', () => {
     const contents = (type: string) => client.events.filter(e => e.event_type === type)
       .map(e => JSON.parse(e.content));
     expect(contents('TEXT_MESSAGE_CONTENT').map(e => e.delta)).toEqual(['开始核对。', '核对完成。']);
+    expect(contents('STEP_STARTED').map(e => e.stepName)).toEqual(['执行中']);
     expect(new Set(contents('TEXT_MESSAGE_START').map(e => e.messageId)).size).toBe(2);
     const starts = contents('REASONING_MESSAGE_START').map(e => e.messageId);
     if (detail === 'brief') {

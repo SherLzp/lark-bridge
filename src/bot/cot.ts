@@ -244,8 +244,8 @@ export class CotPublisher {
       input: { query: this.inputPreview },
     });
     this.enqueue('STEP_STARTED', {
-      stepId: `step-understand-${this.runId}`,
-      stepName: '等待执行事件',
+      stepId: `step-execution-${this.runId}`,
+      stepName: '执行中',
     });
     this.heartbeat = setInterval(() => {
       log.info('cot', 'heartbeat', {
@@ -311,7 +311,7 @@ export class CotPublisher {
       const pending = this.buffer.splice(0);
       this.enqueue('RUN_STARTED', { threadId: this.scope, runId: this.runId });
       this.enqueue('STEP_STARTED', {
-        stepId: `continued-${created.cotId}`, stepName: '任务继续中｜本面板接续上一段进度，任务尚未完成',
+        stepId: `step-execution-${this.runId}`, stepName: '任务继续中',
       });
       for (const event of pending) this.buffer.push({ ...event, timestamp: this.nextTimestamp() });
       try {
@@ -514,7 +514,6 @@ export async function consumeCotEvents(
   opts: { detail: CotMessagesMode; showTools?: boolean; onStatus?: (snapshot: string) => void },
 ): Promise<void> {
   let reasoningOpen = false;
-  let textStepOpen = false;
   let textMessageOpen = false;
   let textMessageIndex = 0;
   let textMessageId: string | undefined;
@@ -522,53 +521,16 @@ export async function consumeCotEvents(
   let reasoningMessageId: string | undefined;
   let reasoningMessageIndex = 0;
   let reasoningBlockId: string | undefined;
-  const finalStepId = `step-process-${publisher.runId}`;
-  const startedAt = Date.now();
-  let lastActivityAt: number | undefined;
-  let lastActivity = '尚未收到执行事件';
-  let returnedTools = 0;
-  let failedTools = 0;
   let latestProgress = '';
-  let statusIndex = 0;
-  let statusStep: { stepId: string; stepName: string } | undefined;
-  // Observation only: this timer never interrupts the agent or invents progress.
-  const statusTimer = setInterval(publishStatus, 60_000);
-  statusTimer.unref();
 
   function closeStatus(): void {
-    if (statusStep) publisher.enqueue('STEP_FINISHED', statusStep);
-    statusStep = undefined;
-  }
-
-  function publishStatus(): void {
-    const now = Date.now();
-    const silentSeconds = Math.floor((now - (lastActivityAt ?? startedAt)) / 1000);
-    const lastTime = lastActivityAt === undefined ? '无' : statusClock(lastActivityAt);
-    closeStatus();
-    statusStep = {
-      stepId: `status-${publisher.runId}-${++statusIndex}`,
-      stepName: `已运行 ${Math.floor((now - startedAt) / 60_000)} 分钟｜最近事件：${lastActivity}｜${lastTime}`
-        + (returnedTools || toolBrief.size ? `｜工具已返回 ${returnedTools}（失败 ${failedTools}），进行中 ${toolBrief.size}` : '')
-        + (silentSeconds >= 120 ? `｜暂无新进展（${silentSeconds} 秒）` : ''),
-    };
-    opts.onStatus?.(`${statusStep.stepName}${latestProgress ? `\n最近进度片段：\n${latestProgress}` : ''}`);
-    publisher.enqueue('STEP_STARTED', statusStep);
+    publisher.enqueue('STEP_FINISHED', {stepId: `step-execution-${publisher.runId}`, stepName: '执行中'});
   }
 
   try {
+    opts.onStatus?.('执行中。');
     for await (const evt of events) {
       if (evt.type === 'system' || evt.type === 'usage') continue;
-      if (evt.type !== 'done' && evt.type !== 'error') {
-        if (lastActivityAt === undefined) publisher.enqueue('STEP_FINISHED', {
-          stepId: `step-understand-${publisher.runId}`, stepName: '等待执行事件',
-        });
-        lastActivityAt = Date.now();
-        lastActivity = {
-          thinking: '收到思考摘要', tool_use: '工具调用开始', tool_result: '工具返回',
-          text: '收到进度说明', final_text: '收到最终结果',
-        }[evt.type];
-      }
-
       if (evt.type === 'thinking') {
         closeTextIfNeeded();
         if (opts.detail !== 'detailed') continue;
@@ -592,12 +554,8 @@ export async function consumeCotEvents(
       if (evt.type === 'tool_use') {
         closeReasoningIfNeeded();
         closeTextIfNeeded();
-        toolBrief.set(evt.id, { name: evt.name, input: opts.showTools === false ? undefined : evt.input });
-        lastActivity = `工具调用开始：${truncateUtf8(evt.name, 100)}`;
-        if (opts.showTools === false) {
-          publishStatus();
-          continue;
-        }
+        if (opts.showTools === false) continue;
+        toolBrief.set(evt.id, { name: evt.name, input: evt.input });
         const toolCallId = evt.id;
         const detailed = opts.detail === 'detailed';
         const showSummary = opts.detail === 'brief' || detailed;
@@ -618,15 +576,9 @@ export async function consumeCotEvents(
         continue;
       }
       if (evt.type === 'tool_result') {
+        if (opts.showTools === false) continue;
         const brief = toolBrief.get(evt.id);
         toolBrief.delete(evt.id);
-        returnedTools += 1;
-        if (evt.isError) failedTools += 1;
-        lastActivity = `工具返回：${truncateUtf8(brief?.name ?? '未知工具', 100)}：${evt.isError ? '失败' : '已完成'}`;
-        if (opts.showTools === false) {
-          publishStatus();
-          continue;
-        }
         const detailed = opts.detail === 'detailed';
         publisher.enqueue('TOOL_CALL_RESULT', {
           messageId: `tool-result-${evt.id}`,
@@ -642,14 +594,8 @@ export async function consumeCotEvents(
       }
       if (evt.type === 'text') {
         latestProgress = ((textMessageOpen ? latestProgress : '') + evt.delta).slice(-1500);
+        opts.onStatus?.(`执行中。\n\n${latestProgress}`);
         closeReasoningIfNeeded();
-        if (!textStepOpen) {
-          textStepOpen = true;
-          publisher.enqueue('STEP_STARTED', {
-            stepId: finalStepId,
-            stepName: '执行进度',
-          });
-        }
         if (!textMessageOpen) {
           textMessageOpen = true;
           textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
@@ -663,16 +609,9 @@ export async function consumeCotEvents(
       }
       if (evt.type === 'final_text') continue;
       if (evt.type === 'done' || evt.type === 'error') {
-        clearInterval(statusTimer);
         closeStatus();
         closeReasoningIfNeeded();
         closeTextIfNeeded();
-        if (textStepOpen) {
-          publisher.enqueue('STEP_FINISHED', {
-            stepId: finalStepId,
-            stepName: '执行进度',
-          });
-        }
         if (evt.type === 'error') {
           publisher.enqueue('RUN_ERROR', { message: evt.message, code: evt.terminationReason ?? 'error' });
           await publisher.finish('error');
@@ -690,16 +629,14 @@ export async function consumeCotEvents(
     }
     closeReasoningIfNeeded();
     closeTextIfNeeded();
-    clearInterval(statusTimer);
     closeStatus();
-    await publisher.finish('done');
+    publisher.enqueue('RUN_ERROR', {message: '执行流已结束，但未收到任务结束确认。', code: 'missing_terminal'});
+    await publisher.finish('error');
   } catch (err) {
-    clearInterval(statusTimer);
     closeStatus();
     log.warn('cot', 'consume-failed', { err: err instanceof Error ? err.message : String(err) });
+    publisher.enqueue('RUN_ERROR', {message: '执行事件流中断，任务未确认完成。', code: 'stream_error'});
     await publisher.finish('error');
-  } finally {
-    clearInterval(statusTimer);
   }
 
   function closeReasoningIfNeeded(): void {
@@ -807,21 +744,6 @@ function cotFailureCode(body: string): number | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * Status clock for the operator-facing progress step. Tokyo time: the operator
- * reads these groups in JST, so a UTC stamp disagreed with every other clock in
- * the room by nine hours.
- */
-function statusClock(ms: number): string {
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Tokyo',
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).format(new Date(ms)) + ' JST';
 }
 
 function stringValue(value: unknown): string | undefined {
