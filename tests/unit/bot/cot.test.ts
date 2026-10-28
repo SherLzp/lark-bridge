@@ -30,12 +30,17 @@ describe('COT event mapping', () => {
       // Status clock is Tokyo time: 12:00Z is 21:00 JST.
       expect(steps()).toContain('21:00:00 JST');
       expect(steps()).toContain('工具调用开始');
+      expect(steps()).toContain('Read');
+      expect(steps()).toContain('进行中 1');
       events.push({ type: 'tool_result', id: 'tool', output: 'sensitive output', isError: false });
       release();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(steps().split('\n').at(-1)).toContain('工具返回');
       expect(steps().split('\n').at(-1)).toContain('21:02:01 JST');
       expect(steps().split('\n').at(-1)).not.toContain('暂无新进展');
+      expect(steps()).toContain('Read：已完成');
+      expect(steps()).toContain('已返回 1');
+      expect(steps()).toContain('进行中 0');
       expect(JSON.stringify(client.events)).not.toContain('sensitive output');
       if (terminal === 'throw') fail = true;
       else events.push(terminal === 'done' ? { type: 'done', terminationReason: 'normal' }
@@ -48,6 +53,120 @@ describe('COT event mapping', () => {
       expect(client.completed).toEqual([terminal === 'done' ? 'done' : 'error']);
       expect(vi.getTimerCount()).toBe(0);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('reports tool failures and concurrent work without exposing hidden args or output', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'tool-status', scope: 'oc_chat', inputPreview: 'run' });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      {type:'tool_use',id:'a',name:'Read',input:{file_path:'private-path'}},
+      {type:'tool_use',id:'b',name:'command_execution',input:{command:'secret-command'}},
+      {type:'tool_result',id:'a',output:'private-output',isError:false},
+      {type:'tool_result',id:'b',output:'private-error',isError:true},
+      {type:'done',terminationReason:'normal'},
+    ]),publisher,{detail:'detailed',showTools:false});
+    const content=client.events.map(e=>JSON.parse(e.content).stepName??'').join('\n');
+    expect(content).toContain('进行中 2');
+    expect(content).toContain('command_execution：失败');
+    expect(content).toContain('已返回 2');
+    expect(content).toContain('失败 1');
+    expect(content).toContain('进行中 0');
+    for(const hidden of ['private-path','secret-command','private-output','private-error'])
+      expect(JSON.stringify(client.events)).not.toContain(hidden);
+    expect(client.events.some(e=>e.event_type.startsWith('TOOL_CALL'))).toBe(false);
+  });
+
+  it('announces a continuing run on age rotation, without declaring the run finished', async () => {
+    vi.useFakeTimers();
+    const client=new FakeCotClient();
+    const publisher=new CotPublisher({client,chatId:'oc_chat',originMessageId:'om_topic',
+      runId:'long-run',scope:'oc_chat',inputPreview:'run',replyInThread:true});
+    try {
+      await publisher.start();
+      await vi.advanceTimersByTimeAsync(601);
+      await vi.advanceTimersByTimeAsync(30*60*1000);
+      publisher.enqueue('STEP_STARTED',{stepId:'next',stepName:'仍在检查'});
+      await vi.advanceTimersByTimeAsync(601);
+      expect(client.continuations).toEqual([{originMessageId:'om_topic',cotId:'cot_fake_2',replyInThread:true}]);
+      expect(client.events.some(e=>JSON.parse(e.content).stepName?.includes('任务继续中'))).toBe(true);
+      expect(client.events.filter(e=>e.event_type==='RUN_STARTED')).toHaveLength(2);
+      expect(client.events.some(e=>e.event_type==='RUN_FINISHED')).toBe(false);
+      expect(client.completed).toEqual(['done']);
+    }finally{await publisher.finish('done');vi.useRealTimers()}
+  });
+
+  it.each([false,true])('does not announce continuation when a long run finishes (edit limit: %s)', async editLimit => {
+    vi.useFakeTimers();
+    const client=new FakeCotClient();
+    const publisher=new CotPublisher({client,chatId:'oc_chat',originMessageId:'om_origin',
+      runId:'finishing-run',scope:'oc_chat',inputPreview:'run'});
+    try {
+      await publisher.start();
+      await vi.advanceTimersByTimeAsync(30*60*1000+1);
+      if(editLimit)client.failUpdate=Object.assign(new Error('edit cap'),{code:230072});
+      await consumeCotEvents(iterate([{type:'done',terminationReason:'normal'}]),publisher,{detail:'brief'});
+      expect(client.createCalls).toHaveLength(1);
+      expect(client.continuations).toEqual([]);
+      expect(client.completed).toEqual(['done']);
+    }finally{vi.useRealTimers()}
+  });
+
+  it('sends a deduplicated continuation notice to the original topic as native Markdown', async () => {
+    const client=new CotClient({tenant:'lark',appId:'test',appSecret:'test'});
+    const request=vi.spyOn(client,'request').mockResolvedValue({message_id:'om_notice'});
+    const ref={cotId:'cot_next',messageId:'om_next'};
+    await client.announceContinuation('om_original',ref,true);
+    expect(request.mock.calls[0]?.[0]).toBe('/open-apis/im/v1/messages/om_original/reply');
+    const body=JSON.parse(String(request.mock.calls[0]?.[1]?.body));
+    expect(body).toMatchObject({msg_type:'post',uuid:'cot-continued-cot_next',reply_in_thread:true});
+    expect(JSON.parse(body.content).zh_cn.content[0][0]).toMatchObject({tag:'md'});
+    expect(body.content).toContain('任务仍在继续');
+    request.mockResolvedValue({});
+    await expect(client.announceContinuation('om_original',ref,true)).rejects.toThrow('missing message_id');
+  });
+
+  it('keeps the new panel usable if the continuation notice fails', async () => {
+    vi.useFakeTimers();
+    const client = new FakeCotClient();
+    client.announceContinuation = async () => { throw new Error('notice unavailable'); };
+    const onDegraded = vi.fn();
+    const publisher = new CotPublisher({client,chatId:'oc_chat',originMessageId:'om_origin',
+      runId:'notice-failure',scope:'oc_chat',inputPreview:'run',onDegraded});
+    try {
+      await publisher.start();
+      await vi.advanceTimersByTimeAsync(30*60*1000+1);
+      publisher.enqueue('STEP_STARTED',{stepId:'next',stepName:'仍在检查'});
+      await vi.advanceTimersByTimeAsync(601);
+      expect(onDegraded).toHaveBeenCalledWith('continuation notice failed');
+      expect(publisher.disabled).toBe(false);
+      expect(client.events.some(e=>JSON.parse(e.content).stepName==='仍在检查')).toBe(true);
+      expect(client.completedRefs[0]).toMatchObject({cotId:'cot_fake'});
+    }finally{await publisher.finish('done');vi.useRealTimers()}
+  });
+
+  it('does not create duplicate panels while rotation is awaiting its notice', async () => {
+    vi.useFakeTimers();
+    const client = new FakeCotClient();
+    let release!: () => void;
+    client.announceContinuation = () => new Promise<void>(resolve => { release = resolve; });
+    const publisher = new CotPublisher({client,chatId:'oc_chat',originMessageId:'om_origin',
+      runId:'slow-notice',scope:'oc_chat',inputPreview:'run'});
+    try {
+      await publisher.start();
+      await vi.advanceTimersByTimeAsync(30*60*1000+1);
+      publisher.enqueue('STEP_STARTED',{stepId:'first',stepName:'检查一'});
+      await vi.advanceTimersByTimeAsync(601);
+      publisher.enqueue('STEP_STARTED',{stepId:'second',stepName:'检查二'});
+      await vi.advanceTimersByTimeAsync(1201);
+      expect(client.createCalls).toHaveLength(2);
+      release();
+      await publisher.finish('done');
+      expect(client.createCalls).toHaveLength(2);
+      expect(client.events.some(e=>JSON.parse(e.content).stepName==='检查二')).toBe(true);
+      expect(client.events.every((e,i)=>i===0||e.timestamp>client.events[i-1]!.timestamp)).toBe(true);
+    }finally{vi.useRealTimers()}
   });
 
   it('also reports a failed completion, rather than silently leaving the spinner active', async () => {
@@ -491,6 +610,7 @@ describe('COT event mapping', () => {
       // (no stale spinner or cancel button on the old segment).
       expect(client.completedRefs[0]).toEqual({ cotId: 'cot_fake', messageId: 'om_cot_fake' });
       expect(client.completed[0]).toBe('done');
+      expect(client.continuations).toHaveLength(1);
       expect(publisher.disabled).toBe(false);
       expect(onDegraded).not.toHaveBeenCalled();
     } finally {
@@ -549,6 +669,10 @@ describe('COT event mapping', () => {
 });
 
 class FakeCotClient {
+  continuations: Array<{originMessageId:string;cotId:string;replyInThread:boolean}> = [];
+  async announceContinuation(originMessageId:string,ref:{cotId:string},replyInThread:boolean):Promise<void> {
+    this.continuations.push({originMessageId,cotId:ref.cotId,replyInThread});
+  }
   events: Array<{ event_type: string; content: string; timestamp: number }> = [];
   updateCalls: number[] = [];
   updateRefs: unknown[] = [];

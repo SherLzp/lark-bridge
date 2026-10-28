@@ -2,6 +2,7 @@ import type { AgentEvent } from '../agent/types';
 import type { CotMessagesMode, TenantBrand } from '../config/schema';
 import { log } from '../core/logger';
 import { toolHeaderText } from '../card/tool-render';
+import { markdownPost } from '../card/markdown-post';
 import type { RunState } from '../card/run-state';
 
 const ENDPOINTS: Record<TenantBrand, string> = {
@@ -167,6 +168,17 @@ export class CotClient {
       body: '',
     });
   }
+
+  async announceContinuation(originMessageId: string, ref: CotRef, replyInThread: boolean): Promise<void> {
+    const receipt = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(originMessageId)}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({
+        msg_type: 'post', uuid: `cot-continued-${ref.cotId}`, reply_in_thread: replyInThread,
+        content: JSON.stringify(markdownPost('**任务仍在继续，尚未完成。**\n过程面板已分段，请查看新的进度面板。旧面板的“任务已完成”仅表示该展示分段关闭；实际任务结果会另行回复。')),
+      }),
+    });
+    if (!stringValue(receipt.message_id)) throw new Error('continuation reply missing message_id');
+  }
 }
 
 interface CotRef {
@@ -181,7 +193,8 @@ interface CotEvent {
 }
 
 export class CotPublisher {
-  private readonly client: Pick<CotClient, 'create' | 'update' | 'complete'>;
+  private readonly client: Pick<CotClient, 'create' | 'update' | 'complete' | 'announceContinuation'>;
+  private readonly replyInThread: boolean;
   readonly chatId: string;
   readonly originMessageId: string;
   readonly runId: string;
@@ -192,6 +205,7 @@ export class CotPublisher {
   degradedReason: string | undefined;
   private buffer: CotEvent[] = [];
   private flushing: Promise<void> | undefined;
+  private finishing = false;
   private timer: NodeJS.Timeout | undefined;
   private heartbeat: NodeJS.Timeout | undefined;
   private lastTimestamp = 0;
@@ -203,12 +217,13 @@ export class CotPublisher {
   private readonly onDegraded?: (reason: string) => void;
 
   constructor(opts: {
-    client: Pick<CotClient, 'create' | 'update' | 'complete'>;
+    client: Pick<CotClient, 'create' | 'update' | 'complete' | 'announceContinuation'>;
     chatId: string;
     originMessageId: string;
     runId: string;
     scope: string;
     inputPreview: string;
+    replyInThread?: boolean;
     onDegraded?: (reason: string) => void;
   }) {
     this.client = opts.client;
@@ -217,6 +232,7 @@ export class CotPublisher {
     this.runId = opts.runId;
     this.scope = opts.scope;
     this.inputPreview = opts.inputPreview;
+    this.replyInThread = opts.replyInThread ?? false;
     this.onDegraded = opts.onDegraded;
   }
 
@@ -290,6 +306,20 @@ export class CotPublisher {
       // abandoned bubble keeps Lark's spinner and cancel affordance forever.
       this.ref = previous;
       return false;
+    }
+    if (!this.finishing) {
+      const pending = this.buffer.splice(0);
+      this.enqueue('RUN_STARTED', { threadId: this.scope, runId: this.runId });
+      this.enqueue('STEP_STARTED', {
+        stepId: `continued-${created.cotId}`, stepName: '任务继续中｜本面板接续上一段进度，任务尚未完成',
+      });
+      for (const event of pending) this.buffer.push({ ...event, timestamp: this.nextTimestamp() });
+      try {
+        await this.client.announceContinuation(this.originMessageId, created, this.replyInThread);
+      } catch (err) {
+        log.warn('cot', 'continuation-notice-failed', { err: cotErrorReason(err) });
+        this.onDegraded?.('continuation notice failed');
+      }
     }
     // The superseded bubble must be closed explicitly: Lark renders an
     // uncompleted COT as still running, so the old segment would keep showing
@@ -366,6 +396,7 @@ export class CotPublisher {
   }
 
   async finish(reason: string): Promise<void> {
+    this.finishing = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -403,17 +434,18 @@ export class CotPublisher {
       if (this.buffer.length > 0 && !this.disabled) await this.flush();
       return;
     }
-    if (this.bubbleStartedAt && Date.now() - this.bubbleStartedAt >= COT_BUBBLE_ROTATE_MS) {
-      if (!(await this.rotate('age-limit'))) {
-        this.disabled = true;
-        this.onDegraded?.(this.degradedReason ?? 'bubble rotation failed');
-        return;
-      }
-    }
-    const events = this.buffer.splice(0);
-    if (events.length === 0) return;
-    const ref = this.ref;
+    if (this.buffer.length === 0) return;
+    let events: CotEvent[] = [];
     this.flushing = (async () => {
+      if (!this.finishing && this.bubbleStartedAt && Date.now() - this.bubbleStartedAt >= COT_BUBBLE_ROTATE_MS) {
+        if (!(await this.rotate('age-limit'))) {
+          this.disabled = true;
+          this.onDegraded?.(this.degradedReason ?? 'bubble rotation failed');
+          return;
+        }
+      }
+      events = this.buffer.splice(0);
+      const ref = this.ref!;
       for (let sent = 0; sent < events.length; sent += COT_EVENTS_PER_CALL) {
         await this.client.update(ref, events.slice(sent, sent + COT_EVENTS_PER_CALL));
       }
@@ -428,6 +460,7 @@ export class CotPublisher {
         const reason = cotErrorReason(err);
         if (isMessageEditLimit(err)) {
           log.warn('cot', 'edit-limit', { err: reason, updates: this.bubbleUpdates });
+          if (this.finishing) return; // Completion closes the existing panel; no false continuation notice.
           this.buffer.unshift(...events);
           if (await this.rotate('edit-limit')) return;
           this.disabled = true;
@@ -493,6 +526,8 @@ export async function consumeCotEvents(
   const startedAt = Date.now();
   let lastActivityAt: number | undefined;
   let lastActivity = '尚未收到执行事件';
+  let returnedTools = 0;
+  let failedTools = 0;
   let latestProgress = '';
   let statusIndex = 0;
   let statusStep: { stepId: string; stepName: string } | undefined;
@@ -513,6 +548,7 @@ export async function consumeCotEvents(
     statusStep = {
       stepId: `status-${publisher.runId}-${++statusIndex}`,
       stepName: `已运行 ${Math.floor((now - startedAt) / 60_000)} 分钟｜最近事件：${lastActivity}｜${lastTime}`
+        + (returnedTools || toolBrief.size ? `｜工具已返回 ${returnedTools}（失败 ${failedTools}），进行中 ${toolBrief.size}` : '')
         + (silentSeconds >= 120 ? `｜暂无新进展（${silentSeconds} 秒）` : ''),
     };
     opts.onStatus?.(`${statusStep.stepName}${latestProgress ? `\n最近进度片段：\n${latestProgress}` : ''}`);
@@ -556,12 +592,16 @@ export async function consumeCotEvents(
       if (evt.type === 'tool_use') {
         closeReasoningIfNeeded();
         closeTextIfNeeded();
-        if (opts.showTools === false) continue;
+        toolBrief.set(evt.id, { name: evt.name, input: opts.showTools === false ? undefined : evt.input });
+        lastActivity = `工具调用开始：${truncateUtf8(evt.name, 100)}`;
+        if (opts.showTools === false) {
+          publishStatus();
+          continue;
+        }
         const toolCallId = evt.id;
         const detailed = opts.detail === 'detailed';
         const showSummary = opts.detail === 'brief' || detailed;
         const title = showSummary ? cotBriefToolTitle(evt.name, evt.input, 'running') : '正在调用工具';
-        toolBrief.set(toolCallId, { name: evt.name, input: evt.input });
         publisher.enqueue('TOOL_CALL_START', {
           toolCallId,
           icon: showSummary ? cotToolIcon(evt.name) : 'default',
@@ -578,9 +618,16 @@ export async function consumeCotEvents(
         continue;
       }
       if (evt.type === 'tool_result') {
-        if (opts.showTools === false) continue;
-        const detailed = opts.detail === 'detailed';
         const brief = toolBrief.get(evt.id);
+        toolBrief.delete(evt.id);
+        returnedTools += 1;
+        if (evt.isError) failedTools += 1;
+        lastActivity = `工具返回：${truncateUtf8(brief?.name ?? '未知工具', 100)}：${evt.isError ? '失败' : '已完成'}`;
+        if (opts.showTools === false) {
+          publishStatus();
+          continue;
+        }
+        const detailed = opts.detail === 'detailed';
         publisher.enqueue('TOOL_CALL_RESULT', {
           messageId: `tool-result-${evt.id}`,
           toolCallId: evt.id,
@@ -591,7 +638,6 @@ export async function consumeCotEvents(
               ? cotBriefToolTitle(brief.name, brief.input, evt.isError ? 'error' : 'done')
               : '工具调用已完成',
         });
-        toolBrief.delete(evt.id);
         continue;
       }
       if (evt.type === 'text') {

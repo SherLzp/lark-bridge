@@ -1132,6 +1132,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         runId: execution.runId,
         scope,
         inputPreview: lastMsg.content,
+        replyInThread: sendOpts.replyInThread,
         onDegraded: (reason) => {
           recovery.start(reason);
         },
