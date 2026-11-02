@@ -347,6 +347,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           workspaces,
           activeRuns,
           pending,
+          media,
           msg,
           controls,
           chatModeCache,
@@ -636,6 +637,7 @@ interface IntakeDeps {
   workspaces: WorkspaceStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
+  media: MediaCache;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -659,6 +661,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     workspaces,
     activeRuns,
     pending,
+    media,
     msg,
     controls,
     chatModeCache,
@@ -805,34 +808,109 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     emsg.resources.map((resource) => resource.fileKey),
   ).trim();
   const attachmentOnly = emsg.resources.length > 0 && instruction === '';
-  const activeRun = activeRuns.get(scope)?.run;
-  if (
-    instruction &&
-    emsg.resources.length === 0 &&
-    !replyQuoteTargetForMessage(emsg, chatMode) &&
-    await activeRuns.steerFollowUp(
-      scope,
-      buildPrompt([emsg], [], [], [], channel.botIdentity),
-    )
-  ) {
-    log.info('intake', 'follow-up-steered', { scope, msgId: emsg.messageId });
-    scheduleSteerReactionCleanup(
-      channel,
-      emsg.messageId,
-      addWorkingReaction(channel, emsg.messageId),
-      activeRun,
-    );
-    return;
+  const handle = activeRuns.get(scope);
+  const deliver = async () => {
+    // /stop and /new must win even while a quote or attachment is downloading.
+    if (handle?.interrupted) return;
+    const batch = instruction && handle?.run.steer
+      ? [...pending.cancel(scope), emsg]
+      : [emsg];
+    if (instruction && handle?.run.steer && activeRuns.get(scope) === handle) {
+      try {
+        const { attachments, quotes } = await prepareMessageContext(
+          batch, chatMode, channel, media, controls.profileConfig,
+        );
+        if (handle.interrupted) return;
+        const images = attachments
+          .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
+          .map((attachment) => attachment.absPath);
+        if (activeRuns.get(scope) === handle && await activeRuns.steerFollowUp(
+          scope, buildPrompt(batch, attachments, quotes, [], channel.botIdentity), images,
+        )) {
+          log.info('intake', 'follow-up-steered', { scope, msgId: emsg.messageId });
+          for (const message of batch) {
+            scheduleSteerReactionCleanup(
+              channel, message.messageId, addWorkingReaction(channel, message.messageId), handle.run,
+            );
+          }
+          return;
+        }
+      } catch (err) {
+        log.warn('intake', 'follow-up-prepare-failed', { scope, err: String(err) });
+      }
+    }
+    if (handle?.interrupted) return;
+    if (instruction && activeRuns.get(scope) === handle && activeRuns.interruptForFollowUp(scope)) {
+      log.info('intake', 'follow-up-interrupt', { scope, msgId: emsg.messageId });
+    }
+    let size = 0;
+    for (const message of batch) {
+      size = pending.push(scope, message, message !== emsg || attachmentOnly);
+    }
+    log.info('intake', attachmentOnly ? 'attachment-held' : 'queued', {
+      scope, queueSize: size, debounceMs: DEBOUNCE_MS,
+    });
+  };
+  if (handle?.run.steer) {
+    // Resolve rich inputs in arrival order; a quick text must not overtake a download.
+    const delivery = (handle.followUpTail ?? Promise.resolve()).then(deliver);
+    handle.followUpTail = delivery.catch(() => {});
+    await delivery;
+  } else {
+    await deliver();
   }
-  if (instruction && activeRuns.interruptForFollowUp(scope)) {
-    log.info('intake', 'follow-up-interrupt', { scope, msgId: emsg.messageId });
+}
+
+async function prepareMessageContext(
+  batch: NormalizedMessage[],
+  mode: ChatMode,
+  channel: LarkChannel,
+  media: MediaCache,
+  profileConfig: Controls['profileConfig'],
+) {
+  const resourceItems = batch.flatMap((m) =>
+    m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
+  );
+  const attachments = await media.resolve(resourceItems, profileConfig.attachments);
+  if (attachments.length > 0) {
+    log.info('media', 'resolved', { count: attachments.length });
+    for (const attachment of attachments) {
+      log.info('attachment', 'decision', {
+        decision: attachment.decision,
+        kind: attachment.kind,
+        hash: attachment.hash,
+        size: attachment.size,
+        sourceMessageId: attachment.sourceMessageId,
+        reason: attachment.rejectionReason,
+      });
+    }
   }
-  const size = pending.push(scope, emsg, attachmentOnly);
-  log.info('intake', attachmentOnly ? 'attachment-held' : 'queued', {
-    scope,
-    queueSize: size,
-    debounceMs: DEBOUNCE_MS,
-  });
+
+  // Collect any reply-quote targets in the batch. Dedup so the same target
+  // quoted by multiple messages in one batch only fetches once. Filter out
+  // ids that are themselves in the batch — those are already in the prompt.
+  const batchIds = new Set(batch.map((m) => m.messageId));
+  const quoteTargets = [
+    ...new Set(
+      batch
+        .map((m) => replyQuoteTargetForMessage(m, mode))
+        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
+    ),
+  ];
+  const quotes: QuotedContext[] = [];
+  for (const targetId of quoteTargets) {
+    const q = await fetchQuotedContext(channel, targetId);
+    if (q) {
+      quotes.push(q);
+      log.info('quote', 'fetched', {
+        messageId: targetId,
+        type: q.rawContentType,
+        contentChars: q.content.length,
+      });
+    }
+  }
+
+  return { attachments, quotes, batchIds, quoteTargets };
 }
 
 interface RunBatchDeps {
@@ -877,47 +955,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const chatId = firstMsg.chatId;
   const threadId = firstMsg.threadId;
 
-  const resourceItems = batch.flatMap((m) =>
-    m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
+  const { attachments, quotes, batchIds, quoteTargets } = await prepareMessageContext(
+    batch, mode, channel, media, controls.profileConfig,
   );
-  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
-  if (attachments.length > 0) {
-    log.info('media', 'resolved', { count: attachments.length });
-    for (const attachment of attachments) {
-      log.info('attachment', 'decision', {
-        decision: attachment.decision,
-        kind: attachment.kind,
-        hash: attachment.hash,
-        size: attachment.size,
-        sourceMessageId: attachment.sourceMessageId,
-        reason: attachment.rejectionReason,
-      });
-    }
-  }
-
-  // Collect any reply-quote targets in the batch. Dedup so the same target
-  // quoted by multiple messages in one batch only fetches once. Filter out
-  // ids that are themselves in the batch — those are already in the prompt.
-  const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = [
-    ...new Set(
-      batch
-        .map((m) => replyQuoteTargetForMessage(m, mode))
-        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
-    ),
-  ];
-  const quotes: QuotedContext[] = [];
-  for (const targetId of quoteTargets) {
-    const q = await fetchQuotedContext(channel, targetId);
-    if (q) {
-      quotes.push(q);
-      log.info('quote', 'fetched', {
-        messageId: targetId,
-        type: q.rawContentType,
-        contentChars: q.content.length,
-      });
-    }
-  }
 
   // Topic upstream context. When the bot is pulled into a topic for the FIRST
   // time (no session yet for this scope), the topic's earlier messages — the

@@ -96,7 +96,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
 class CodexAppServerRun implements AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
-  readonly followUpMode = 'interrupt' as const;
+  readonly followUpMode = 'queue' as const;
 
   private readonly child: CodexChild;
   private readonly queue = new AsyncQueue<AgentEvent>();
@@ -173,13 +173,13 @@ class CodexAppServerRun implements AgentRun {
     this.ready = this.start().catch((error) => this.fail(error));
   }
 
-  steer(prompt: string): Promise<boolean> {
-    const result = this.steerTail.then(() => this.sendSteer(prompt));
+  steer(prompt: string, images: readonly string[] = []): Promise<boolean> {
+    const result = this.steerTail.then(() => this.sendSteer(prompt, images));
     this.steerTail = result.then(() => undefined);
     return result;
   }
 
-  private async sendSteer(prompt: string): Promise<boolean> {
+  private async sendSteer(prompt: string, images: readonly string[]): Promise<boolean> {
     try {
       await this.ready;
       if (this.stopRequested || this.terminal || !this.threadId || !this.turnId) {
@@ -191,7 +191,10 @@ class CodexAppServerRun implements AgentRun {
           threadId: this.threadId,
           expectedTurnId,
           clientUserMessageId: `${this.runId}:steer:${++this.steerId}`,
-          input: [{ type: 'text', text: prompt }],
+          input: [
+            { type: 'text', text: prompt },
+            ...images.map((path) => ({ type: 'localImage', path })),
+          ],
         }),
       );
       // A native continuation may already have replaced the acknowledged turn.

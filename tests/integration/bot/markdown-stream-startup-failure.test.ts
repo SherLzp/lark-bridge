@@ -1,11 +1,12 @@
 import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agent/types.js';
 import type { FakeAgentEvents } from '../../helpers/fake-agent.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
 import { log } from '../../../src/core/logger.js';
+import { SessionCatalog } from '../../../src/session/catalog.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
@@ -58,6 +59,8 @@ interface FakeLarkChannel {
       };
     };
   };
+  fetchRawMessage: ReturnType<typeof vi.fn>;
+  downloadResourceToFile: ReturnType<typeof vi.fn>;
   on(handlers: MessageHandlerMap): void;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
@@ -115,6 +118,143 @@ describe('markdown stream startup failures', () => {
       ),
     );
   });
+
+  it('steers reply quotes with their context without stopping the active run', async () => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await h.channel.handlers.message?.({ ...message('om_reply', 'adjust this'), replyToMessageId: 'om_quote' });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0]?.[0]).toContain('quoted requirements');
+    expect(h.channel.fetchRawMessage).toHaveBeenCalledWith('om_quote', { cardContentType: 'user_card_content' });
+    expect(h.agent.runs[0]?.stopped).toBe(false);
+    expect(h.agent.runOptions).toHaveLength(1);
+  });
+
+  it.each(['image', 'file'] as const)('steers %s plus text with validated media', async (kind) => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await h.channel.handlers.message?.({ ...message('om_media', 'inspect this'),
+      resources: [{ type: kind, fileKey: 'resource-1' }] });
+    expect(steer).toHaveBeenCalledTimes(1);
+    const [prompt, images] = steer.mock.calls[0]!;
+    const payload = JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(payload.attachments[0]).toMatchObject({ decision: 'accepted', kind, sourceMessageId: 'om_media' });
+    expect(await readFile(payload.attachments[0].path, 'utf8')).toBe('fixture resource-1');
+    expect(images).toEqual(kind === 'image' ? [payload.attachments[0].path] : []);
+    expect(h.agent.runs[0]?.stopped).toBe(false);
+    expect(h.agent.runOptions).toHaveLength(1);
+  });
+
+  it('includes held attachments in the next steered instruction', async () => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await h.channel.handlers.message?.({ ...message('om_image', ''), resources: [{ type: 'image', fileKey: 'held' }] });
+    expect(steer).not.toHaveBeenCalled();
+    await h.channel.handlers.message?.(message('om_instruction', 'use the image'));
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0]?.[0]).toContain('om_image');
+    expect(steer.mock.calls[0]?.[1]).toHaveLength(1);
+  });
+
+  it('does not send rejected images as native image input', async () => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    h.profileConfig.attachments.imageMaxBytes = 1;
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await h.channel.handlers.message?.({ ...message('om_image', 'inspect'), resources: [{ type: 'image', fileKey: 'too-large' }] });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer.mock.calls[0]?.[0]).toContain('image-too-large');
+    expect(steer.mock.calls[0]?.[1]).toEqual([]);
+    expect(h.agent.runs[0]?.stopped).toBe(false);
+  });
+
+  it('keeps follow-up order while quote resolution is pending', async () => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    const quote = deferred<unknown[]>();
+    h.channel.fetchRawMessage.mockImplementation(() => quote.promise);
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    const slow = h.channel.handlers.message?.({ ...message('om_slow', 'first change'), replyToMessageId: 'om_quote' });
+    await waitFor(() => h.channel.fetchRawMessage.mock.calls.length === 1);
+    const fast = h.channel.handlers.message?.(message('om_fast', 'second change'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(steer).not.toHaveBeenCalled();
+    quote.resolve([]);
+    await Promise.all([slow, fast]);
+    expect(steer.mock.calls.map(([prompt]) => JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!).text))
+      .toEqual(['first change', 'second change']);
+  });
+
+  it('lets /stop cancel a follow-up while quote resolution is pending', async () => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    const quote = deferred<unknown[]>();
+    h.channel.fetchRawMessage.mockImplementation(() => quote.promise);
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    const slow = h.channel.handlers.message?.({ ...message('om_slow', 'change'), replyToMessageId: 'om_quote' });
+    await waitFor(() => h.channel.fetchRawMessage.mock.calls.length === 1);
+    await h.channel.handlers.message?.(message('om_stop', '/stop'));
+    quote.resolve([]);
+    await slow;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(steer).not.toHaveBeenCalled();
+    expect(h.agent.runs[0]?.stopped).toBe(true);
+    expect(h.agent.runOptions).toHaveLength(1);
+  });
+
+  it.each(['rejected', 'throws', 'finished-during-prepare'] as const)(
+    'queues the rich follow-up on the saved thread when steer is %s', async (failure) => {
+      const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => {
+        if (failure === 'throws') throw new Error('steer unavailable');
+        return false;
+      });
+      const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+        events: [[{ type: 'system', threadId: 'thread-1' }], [{ type: 'done', terminationReason: 'normal' }]], steer });
+      const catalog = new SessionCatalog(join(h.tmp.profile, 'catalog.json'));
+      cleanups.push(() => catalog.flush());
+      await startTestBridge({ ...h, sessionCatalog: catalog });
+      await h.channel.handlers.message?.(message('om_first', 'first'));
+      await waitFor(() => h.agent.runOptions.length === 1);
+      if (failure === 'finished-during-prepare') {
+        h.channel.fetchRawMessage.mockImplementation(async () => {
+          h.agent.runs[0]!.complete();
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return [];
+        });
+      }
+      await h.channel.handlers.message?.({ ...message('om_reply', 'continue with this'), replyToMessageId: 'om_quote' });
+      if (failure !== 'finished-during-prepare') {
+        expect(steer).toHaveBeenCalledTimes(1);
+        expect(h.agent.runs[0]?.stopped).toBe(false);
+        expect(h.agent.runOptions).toHaveLength(1);
+        h.agent.runs[0]!.complete();
+      }
+      await waitFor(() => h.agent.runOptions.length === 2);
+      expect(h.agent.runOptions[1]?.threadId).toBe('thread-1');
+      expect(h.agent.runOptions[1]?.prompt).toContain('continue with this');
+    },
+  );
 
   it('does not leave the IM queue blocked when the agent exits before stream producer starts', async () => {
     const h = await createHarness();
@@ -511,7 +651,7 @@ async function createHarness(options: {
   /** Codex holds its answer back for a dedicated final reply; Claude streams it. */
   agentKind?: 'claude' | 'codex';
   followUpMode?: 'queue' | 'interrupt';
-  steer?: (prompt: string) => Promise<boolean>;
+  steer?: (prompt: string, images?: readonly string[]) => Promise<boolean>;
   holdOpen?: boolean;
 } = {}): Promise<{
   tmp: TmpProfile;
@@ -595,6 +735,8 @@ async function createHarness(options: {
 }
 
 async function startTestBridge(h: {
+  tmp: TmpProfile;
+  sessionCatalog?: SessionCatalog;
   profileConfig: ReturnType<typeof createDefaultProfileConfig>;
   agent: FakeAgentAdapter;
   sessions: SessionStore;
@@ -603,8 +745,10 @@ async function startTestBridge(h: {
 }): Promise<void> {
   const bridge = await startChannel({
     cfg: h.profileConfig,
+    appPaths: { mediaDir: join(h.tmp.profile, 'media'), secretsFile: join(h.tmp.profile, 'secrets.enc'), keystoreSaltFile: join(h.tmp.profile, 'salt') },
     agent: h.agent,
     sessions: h.sessions,
+    sessionCatalog: h.sessionCatalog,
     workspaces: h.workspaces,
     controls: h.controls,
   });
@@ -645,6 +789,15 @@ function createFakeLarkChannel(harnessOptions: {
         },
       },
     },
+    fetchRawMessage: vi.fn(async (messageId: string) => [{
+      message_id: messageId, msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'quoted requirements' }) },
+      sender: { id: 'ou_user' },
+    }]),
+    downloadResourceToFile: vi.fn(async (_messageId, key, kind, path) => {
+      await writeFile(path, `fixture ${key}`);
+      return { contentType: kind === 'image' ? 'image/png' : 'application/pdf' };
+    }),
     on(nextHandlers) {
       Object.assign(handlers, nextHandlers);
     },

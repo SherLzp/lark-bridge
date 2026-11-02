@@ -3,6 +3,7 @@ import type { AgentRun } from '../agent/types';
 export interface RunHandle {
   run: AgentRun;
   interrupted: boolean;
+  followUpTail?: Promise<void>;
 }
 
 export class ActiveRuns {
@@ -91,11 +92,11 @@ export class ActiveRuns {
     return this.interrupt(chatId);
   }
 
-  async steerFollowUp(chatId: string, prompt: string): Promise<boolean> {
+  async steerFollowUp(chatId: string, prompt: string, images?: readonly string[]): Promise<boolean> {
     const run = this.handles.get(chatId)?.run;
     if (!run?.steer) return false;
     try {
-      return await run.steer(prompt);
+      return await run.steer(prompt, images);
     } catch {
       return false;
     }

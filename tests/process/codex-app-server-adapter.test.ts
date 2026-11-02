@@ -104,6 +104,28 @@ describe('CodexAppServerAdapter', () => {
     },
   );
 
+  it('steers images into the existing turn without interrupting or starting a new one', async () => {
+    const fake = await createFakeAppServer();
+    cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'rich-steer', prompt: 'initial', cwd: fake.dir,
+    });
+    const iterator = run.events[Symbol.asyncIterator]();
+    await iterator.next();
+    expect(run.followUpMode).toBe('queue');
+    expect(await run.steer?.('inspect this', ['/tmp/verified.png'])).toBe(true);
+    await collect(iterator);
+    expect(await run.waitForExit(1_000)).toBe(true);
+    const record = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+    expect(record.requests.filter((r: { method: string }) => r.method === 'turn/steer')).toEqual([
+      expect.objectContaining({ params: expect.objectContaining({ threadId: 'thread-1', expectedTurnId: 'turn-1',
+        input: [{ type: 'text', text: 'inspect this' }, { type: 'localImage', path: '/tmp/verified.png' }],
+      }) }),
+    ]);
+    expect(record.requests.filter((r: { method: string }) => r.method === 'turn/start')).toHaveLength(1);
+    expect(record.requests.some((r: { method: string }) => r.method === 'turn/interrupt')).toBe(false);
+  });
+
   it('steers an active turn and streams commands, files, commentary, and final text', async () => {
     const fake = await createFakeAppServer();
     cleanups.push(fake.dir);

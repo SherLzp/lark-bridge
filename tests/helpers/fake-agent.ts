@@ -10,6 +10,7 @@ export interface FakeAgentRun extends AgentRun {
   readonly opts: AgentRunOptions;
   readonly stopped: boolean;
   readonly waitForExitCalls: number;
+  complete(): void;
 }
 
 class FakeRun implements FakeAgentRun {
@@ -27,7 +28,7 @@ class FakeRun implements FakeAgentRun {
     events: readonly AgentEvent[],
     waitForExitResult: boolean,
     followUpMode?: 'queue' | 'interrupt',
-    private readonly steerHandler?: (prompt: string) => Promise<boolean>,
+    private readonly steerHandler?: (prompt: string, images?: readonly string[]) => Promise<boolean>,
     private readonly holdOpen = false,
   ) {
     this.runId = opts.runId;
@@ -45,13 +46,17 @@ class FakeRun implements FakeAgentRun {
     return this.#waitForExitCalls;
   }
 
+  complete(): void {
+    this.#releaseHold?.();
+  }
+
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#releaseHold?.();
   }
 
-  async steer(prompt: string): Promise<boolean> {
-    return this.steerHandler ? this.steerHandler(prompt) : false;
+  async steer(prompt: string, images?: readonly string[]): Promise<boolean> {
+    return this.steerHandler ? this.steerHandler(prompt, images) : false;
   }
 
   async waitForExit(): Promise<boolean> {
@@ -68,6 +73,7 @@ class FakeRun implements FakeAgentRun {
       await new Promise<void>((resolve) => {
         this.#releaseHold = resolve;
       });
+      if (!this.#stopped) yield { type: 'done', terminationReason: 'normal' };
     }
   }
 }
@@ -86,7 +92,7 @@ export class FakeAgentAdapter implements AgentAdapter {
   #eventRuns: AgentEvent[][];
   #waitForExitResults: boolean[];
   #followUpMode: 'queue' | 'interrupt' | undefined;
-  #steer: ((prompt: string) => Promise<boolean>) | undefined;
+  #steer: ((prompt: string, images?: readonly string[]) => Promise<boolean>) | undefined;
   #holdOpen: boolean;
 
   constructor(options: {
@@ -96,7 +102,7 @@ export class FakeAgentAdapter implements AgentAdapter {
     events?: FakeAgentEvents;
     waitForExit?: boolean | readonly boolean[];
     followUpMode?: 'queue' | 'interrupt';
-    steer?: (prompt: string) => Promise<boolean>;
+    steer?: (prompt: string, images?: readonly string[]) => Promise<boolean>;
     holdOpen?: boolean;
   } = {}) {
     this.id = options.id ?? 'fake-agent';
