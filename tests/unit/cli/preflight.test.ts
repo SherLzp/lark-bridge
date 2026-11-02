@@ -757,7 +757,8 @@ describe('lark-cli preflight', () => {
       ['config', 'default-as', 'auto'],
       ['config', 'show'],
     ]);
-    expect(mocks.calls[0]?.env?.LARKSUITE_CLI_CONFIG_DIR).toBeUndefined();
+    // Source discovery preserves the caller's environment, including a bound Bridge profile.
+    expect(mocks.calls[0]?.env?.LARKSUITE_CLI_CONFIG_DIR).toBe(process.env.LARKSUITE_CLI_CONFIG_DIR);
     expect(mocks.calls[1]?.env).toMatchObject({
       LARKSUITE_CLI_CONFIG_DIR: appPaths.larkCliConfigDir,
     });

@@ -47,10 +47,11 @@ describe('profile-aware secrets commands', () => {
     await setSecret(fallback, 'from-alpha', resolveAppPaths({ rootDir: root, profile: 'alpha' }));
     const warnings: string[] = [];
 
-    await expect(resolveSecretAcrossProfiles(duplicate, root, (msg) => warnings.push(msg))).resolves.toBe(
+    // This fixture exercises standalone discovery, not the caller's bound profile.
+    await expect(resolveSecretAcrossProfiles(duplicate, root, (msg) => warnings.push(msg), '')).resolves.toBe(
       'from-active',
     );
-    await expect(resolveSecretAcrossProfiles(fallback, root, (msg) => warnings.push(msg))).resolves.toBe(
+    await expect(resolveSecretAcrossProfiles(fallback, root, (msg) => warnings.push(msg), '')).resolves.toBe(
       'from-alpha',
     );
 
@@ -92,6 +93,9 @@ describe('profile-aware secrets commands', () => {
       resolveSecretAcrossProfiles(duplicate, root, (msg) => warnings.push(msg), 'alpha'),
     ).resolves.toBe('from-alpha');
 
+    // A selected profile must not fall back to another profile's credential.
+    await expect(resolveSecretAcrossProfiles(duplicate, root, (msg) => warnings.push(msg), 'missing-profile'))
+      .resolves.toBeUndefined();
     expect(warnings).toEqual([]);
   });
 
