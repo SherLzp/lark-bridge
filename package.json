@@ -37,7 +37,7 @@
   "scripts": {
     "dev": "tsup --watch",
     "build:web": "vite build web",
-    "build": "pnpm build:web && tsup",
+    "build": "pnpm build:web && tsup && node bin/build-schedule-workflows.mjs",
     "typecheck": "tsc --noEmit",
     "pretest": "pnpm build:web",
     "test": "vitest run",
@@ -54,6 +54,10 @@
     "@iluolyx/aamp-feishu-bridge": "0.1.52-dev.5",
     "@larksuite/channel": "^0.6.0",
     "@larksuiteoapi/node-sdk": "1.73.0",
+    "@temporalio/activity": "1.25.0",
+    "@temporalio/client": "1.25.0",
+    "@temporalio/worker": "1.25.0",
+    "@temporalio/workflow": "1.25.0",
     "aamp-sdk": "npm:@luckyterry/aamp-sdk@0.1.24-dev.1",
     "commander": "^12.1.0",
     "cross-spawn": "^7.0.6",
@@ -99,10 +103,14 @@
   },
   "pnpm": {
     "overrides": {
-      "protobufjs": "7.6.5",
       "qs": "6.16.0",
       "@luckyterry/aamp-sdk>nodemailer": "10.0.9",
-      "ws": "8.21.3"
+      "ws": "8.21.3",
+      "protobufjs@<8": "7.6.5",
+      "postcss>nanoid": "^3.3.18",
+      "source-map-js@<1.2.2": "^1.2.2",
+      "postcss@<8.5.23": "^8.5.23",
+      "esbuild@>=0.27.3 <0.28.1": "^0.28.1"
     },
     "onlyBuiltDependencies": [
       "esbuild",

@@ -61,6 +61,7 @@ type StoredProfileConfig = Pick<
   | 'comments'
   | 'meeting'
   | 'task'
+  | 'scheduler'
   | 'larkCli'
 >;
 
@@ -101,6 +102,7 @@ function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
     comments: {},
     meeting: profile.meeting,
     task: profile.task,
+    ...(profile.scheduler ? { scheduler: profile.scheduler } : {}),
     larkCli: profile.larkCli,
   };
 }

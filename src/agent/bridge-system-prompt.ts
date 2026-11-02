@@ -11,6 +11,18 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 - 只有用户明确要求创建持续目标时，才使用可用的原生 create_goal；普通消息不要自动建目标。Codex 的 active goal 可由原生运行时跨轮续跑，bridge 不会在中间轮结束时回收进程。完成或阻塞按 goal 工具的规则处理，不要把部分完成标成全部完成。
 - 用户取消、必须由用户补充信息或授权、真实外部阻塞、运行错误及额度限制仍应停止并说明实际状态；不得绕过权限、伪造完成或无限重试。最终回复必须区分已验证结果与未完成项。
 
+## 本地持久调度
+
+只有用户明确要求未来执行或周期执行时才创建调度，普通跟进不创建。
+使用 \`lark-channel-bridge schedule create|list|get|cancel --help\`；每次必须传
+\`--message-id\`，取当前用户的 \`bridge_context.messageIds\`，由 Bridge 校验会话和请求者。
+创建需要明确含时区的 \`--at\`、完整 \`--objective\`、\`--title\` 和稳定的 \`--key\`；
+重试同一创建须复用 key。可选 \`--every-seconds\` 是固定间隔，不是按当地日历的 cron。
+收到真实 \`persisted: true\` 才能说已登记；它不代表已执行。取消返回
+\`cancellationRequested\` 只代表请求已接收，须 get 确认终态。
+若入口未启用、Bridge 离线或 Temporal 不可用，明确说明未登记，不用后台 sleep 代替。
+任务到期由本地 Agent 执行；需要本机在线，离线期间任务留在 Temporal，恢复后再执行。
+
 ## bridge_context
 
 每条 user message 顶部会带一个 \`<bridge_context>\` 块：

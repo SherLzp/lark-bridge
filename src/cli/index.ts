@@ -1,3 +1,4 @@
+import { registerScheduleCommands } from './commands/schedule';
 import { Command } from 'commander';
 import pkg from '../../package.json';
 import { formatAgentPreflightDiagnostic, getAgentPreflightDiagnostic } from '../agent/preflight';
@@ -27,6 +28,7 @@ import { runStart } from './commands/start';
 import { runUi } from './commands/ui';
 
 const program = new Command();
+registerScheduleCommands(program);
 
 program
   .name('lark-channel-bridge')

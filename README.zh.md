@@ -401,3 +401,53 @@ app-server 模式续跑前先只读检查历史；已有此错误时不发起 `t
 服务端没有通用的恢复接口；错误类别也不等于确认用户违规或证明具体操作有问题。
 代码更新后，常驻 bridge 进程需重启才会加载新版本。
 参见 [OpenAI 官方处理指引](https://developers.openai.com/api/docs/guides/safety-checks/misalignment-monitoring)。
+
+## 本地持久调度（Temporal，按 profile 启用）
+
+到期执行的是本地 Bridge／CLI Agent，不是 AIRAX 平台 Agent。Temporal 保存工作流状态和
+持久计时器；复用本地执行器、进程池、会话和权限校验，不另建定时数据库或后台 shell。
+
+在当前 profile 增加配置后重启 Bridge：
+
+```json
+{"scheduler":{"address":"127.0.0.1:7233","namespace":"default","workerId":"my-local-node"}}
+```
+
+地址只能是本机 Temporal 或私有 loopback 隧道。`workerId` 必须稳定且对本机安装唯一，
+不要在另一台机器复用。本功能不创建 namespace、不修改服务保留期、不重启 Temporal。
+未配置时不连接；worker 启动失败不影响普通聊天，但不能声称已提供调度服务。
+
+Agent 在现有 Bridge 环境调用：
+
+```bash
+lark-channel-bridge schedule create --message-id om_当前用户消息 \
+  --title "复核" --objective "复核已约定的文件，并把结果发回本会话" \
+  --at "2027-01-12T09:00:00+09:00" --key "同一次请求的稳定键"
+lark-channel-bridge schedule list --message-id om_当前用户消息
+lark-channel-bridge schedule get 调度ID --message-id om_当前用户消息
+lark-channel-bridge schedule cancel 调度ID --message-id om_当前用户消息
+```
+
+- 消息 ID 必须来自本次 Bridge 运行期间已接收的人类消息；由 Bridge 绑定请求者、会话／话题和
+  当前工作目录，不接受调用方指定其他 actor/chat/cwd。仅 loopback API，token 文件为私有权限，
+  采用与本地管理控制台相同的 OS 用户信任边界；拒绝浏览器 Origin 请求。
+- `--at` 必须明确时区偏移。可选 `--every-seconds` 表示**每次成功结束后**再等该间隔，最少 60 秒；
+  本版不支持 cron／按当地日历循环，不并发重叠，不集中补跑错过周期，每次循环 continue-as-new。
+- 创建重试复用相同 key 和参数。`persisted: true` 只表示 Temporal 已持久登记，不表示已执行。
+  去重和已结束记录的可查询期限受现有 namespace 的历史保留期限制，不是永久审计归档。
+- 本机离线或 Bridge 重启时，等待中的任务留在 Temporal，worker 恢复后再执行。
+  会话繁忙时用 Temporal timer 延后，不强行打断；执行时重新校验权限、Agent 类型和工作目录，
+  这些发生变化可能阻止旧任务。话题结果仍回原话题。
+- 任务签名绑定 workflow ID 和本地队列，不能通过直接往共享 Temporal 塞参数来调用本地 Agent。
+  应用签名密钥轮换会使旧任务签名失效。
+- Activity 有心跳且仅尝试一次；运行中崩溃／外部效果不明时不盲目重跑，应先 `get` 并核对实际工作。
+  单次本地执行上限 24 小时。取消先返回请求已接收，须 `get` 确认终态，不能撤销已完成的副作用。
+- 正常 Agent 完成且取得飞书发送回执才算完成；失败状态及运行／发送引用通过 `get` 查看。
+
+真实恢复测试使用独立测试服务，不连接生产隧道：
+
+```bash
+temporal server start-dev --headless --port 17243
+pnpm build
+BRIDGE_TEMPORAL_TEST_ADDRESS=127.0.0.1:17243 pnpm exec vitest run tests/integration/scheduler
+```

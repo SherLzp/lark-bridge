@@ -376,3 +376,68 @@ A missing module, a bad factory, or a throwing adapter all degrade to noop — t
 [MIT](./LICENSE)
 
 <img src="./assets/feedback-group-qr.png" alt="Feedback group QR code" width="360">
+
+## Local durable scheduling (Temporal, opt-in)
+
+This runs the **local CLI Agent**, not an AIRAX platform Agent. Temporal owns the
+workflow state and durable timers; the bridge has no timer database or background
+shell scheduler. The existing local executor, process pool, session catalog and
+permission checks remain the execution path.
+
+Set `scheduler` in the current profile (then restart that Bridge):
+
+```json
+{"scheduler":{"address":"127.0.0.1:7233","namespace":"default","workerId":"my-local-node"}}
+```
+
+Use an existing Temporal endpoint or a private loopback tunnel. `workerId` must be
+stable and unique to this local installation; do not reuse it on another computer.
+Nothing registers namespaces, changes server retention, or starts/restarts Temporal.
+Disabled profiles do not connect. Worker startup failures leave ordinary chat usable
+but fail schedule requests explicitly.
+
+From the Agent's existing Bridge environment:
+
+```bash
+lark-channel-bridge schedule create --message-id om_CURRENT_USER_MESSAGE \
+  --title "Review" --objective "Review the agreed files and report the result" \
+  --at "2027-01-12T09:00:00+09:00" --key "request-stable-key"
+lark-channel-bridge schedule list --message-id om_CURRENT_USER_MESSAGE
+lark-channel-bridge schedule get SCHEDULE_ID --message-id om_CURRENT_USER_MESSAGE
+lark-channel-bridge schedule cancel SCHEDULE_ID --message-id om_CURRENT_USER_MESSAGE
+```
+
+- The message ID must be a human message accepted by this running Bridge. It
+  binds requester, conversation/topic and selected workspace; callers cannot
+  supply arbitrary actor/chat/workspace fields. The loopback-only API uses a
+  private per-profile token file, with the same OS-user trust boundary as the
+  local management console. Browser-origin calls are rejected.
+- `--at` requires an absolute RFC3339 instant with an explicit timezone offset.
+  Optional `--every-seconds` waits at least 60 seconds **after each successful
+  completion**. There is no cron/calendar recurrence in this version, no overlap,
+  and no burst replay of missed intervals. Each recurrence continues-as-new.
+- Retry uncertain creates with the same key and payload. `persisted: true`
+  proves registration in Temporal, not task completion. IDs are deduplicated
+  while Temporal retains their workflow chain. Closed history/list entries follow
+  the existing namespace retention; this is not an indefinite audit archive.
+- Offline or restarted Bridge nodes execute waiting work when their worker
+  returns. Busy conversations defer via a durable Temporal timer, not interruption.
+  Current permission, Agent kind and workspace are checked again before execution;
+  changes may block old jobs. Topic replies keep their original topic anchor.
+- A signed job is bound to its workflow ID and local queue; arbitrary submissions
+  to the shared Temporal server cannot become local Agent execution. Rotating the
+  app signing secret invalidates previously signed jobs.
+- Activities heartbeat and have **one attempt**. A crash/uncertain external effect
+  is not blindly replayed; inspect `get` and the real work before creating a retry.
+  A local run is capped at 24 hours. Cancellation is a request until `get` confirms
+  the terminal state and cannot undo effects already completed.
+- Completion requires a normal Agent result **and an outbound Lark message receipt**.
+  Failure details and run/delivery references are available through `get`.
+
+Verification uses a disposable local Temporal server, never the production tunnel:
+
+```bash
+temporal server start-dev --headless --port 17243
+pnpm build
+BRIDGE_TEMPORAL_TEST_ADDRESS=127.0.0.1:17243 pnpm exec vitest run tests/integration/scheduler
+```

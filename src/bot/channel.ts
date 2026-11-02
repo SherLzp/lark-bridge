@@ -1,3 +1,4 @@
+import type { LocalScheduler } from '../scheduler/runtime';
 import { forwardCommentary } from './commentary';
 import { ProgressRecovery } from './progress-recovery';
 import type {
@@ -275,6 +276,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const channel = createLarkChannel(opts);
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
+  const scheduler = controls.profileConfig.scheduler && deps.appPaths?.mediaDir
+    ? new (await import('../scheduler/runtime')).LocalScheduler({ channel, controls, executor, sessions, sessionCatalog, workspaces }, controls.profileConfig.scheduler,
+      join(dirname(deps.appPaths.mediaDir), 'scheduler-endpoint.json'), appSecret)
+    : undefined;
 
   // Pending → run handoff: while a run is active on a chat, block its pending
   // queue so messages keep accumulating without flushing. When the run ends,
@@ -348,6 +353,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           activeRuns,
           pending,
           media,
+          scheduler,
           msg,
           controls,
           chatModeCache,
@@ -499,6 +505,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     });
   }
   await taskBridge?.start();
+  try { await scheduler?.start(); }
+  catch { log.warn('scheduler', 'startup-failed', { profile: controls.profile }); }
   log.info('ws', 'connected', {
     bot: identity?.name ?? 'unknown',
     openId: identity?.openId ?? '-',
@@ -533,6 +541,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // reconnect would be surprising.
       meetingManager?.dispose();
       controls.meeting = undefined;
+      await scheduler?.close();
       await taskBridge?.dispose();
       controls.task = undefined;
       pending.cancelAll();
@@ -638,6 +647,7 @@ interface IntakeDeps {
   activeRuns: ActiveRuns;
   pending: PendingQueue;
   media: MediaCache;
+  scheduler?: LocalScheduler;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -662,6 +672,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     activeRuns,
     pending,
     media,
+    scheduler,
     msg,
     controls,
     chatModeCache,
@@ -774,6 +785,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     );
     return;
   }
+
+  if (senderTypeOf(emsg) !== 'bot') scheduler?.remember({
+    scopeId: scope, chatId: emsg.chatId, chatType: emsg.chatType === 'p2p' ? 'p2p' : 'group',
+    actorId: emsg.senderId, sourceMessageId: emsg.messageId,
+    ...(threadId ? { threadId, threadAnchorMessageId: emsg.rootId ?? emsg.messageId } : {}),
+  });
 
   const handled = await tryHandleCommand({
     channel,

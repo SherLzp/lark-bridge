@@ -1,3 +1,4 @@
+import { validateSchedulerConfig, type SchedulerConfig } from '../scheduler/contracts';
 import type {
   AppCredentials,
   AppPreferences,
@@ -166,6 +167,7 @@ export interface ProfileConfig {
   meeting: MeetingConfig;
   /** Reuse the Task Agent package on the existing channel. Opt-in registers this app. */
   task: { enabled: boolean };
+  scheduler?: SchedulerConfig;
   larkCli: LarkCliConfig;
 }
 
@@ -245,6 +247,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     comments?: unknown;
     meeting?: unknown;
     task?: { enabled?: unknown };
+    scheduler?: unknown;
     larkCli?: unknown;
   };
 
@@ -298,6 +301,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     comments,
     meeting,
     task: { enabled: raw.task?.enabled === true },
+    ...(raw.scheduler !== undefined ? { scheduler: validateSchedulerConfig(raw.scheduler) } : {}),
     larkCli,
   };
 }
