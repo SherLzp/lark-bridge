@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest';
+import { markdownPost } from '../../../src/card/markdown-post';
+import { renderText } from '../../../src/card/text-renderer';
+import { renderCard } from '../../../src/card/run-renderer';
+import { initialState, type RunState } from '../../../src/card/run-state';
+
+const source = '- **TikTok: **RB_nail 表示已有税理士。\n- ** 小红书： **已查公开评论。';
+const expected = '- **TikTok:** RB_nail 表示已有税理士。\n-  **小红书：** 已查公开评论。';
+const state = (text: string): RunState => ({ ...initialState, footer: null, terminal: 'done', blocks: [{ kind: 'text', content: text, streaming: false }] });
+
+describe('Lark Markdown delimiter whitespace', () => {
+ it('repairs both reported labels in native posts without changing their prose', () => {
+  expect(markdownPost(source).zh_cn.content[0]?.[0]?.text).toBe(expected);
+ });
+ it('uses the same normalization for text/streaming markdown and CardKit', () => {
+  expect(renderText(state(source))).toBe(expected);
+  expect(JSON.stringify(renderCard(state(source)))).toContain(JSON.stringify(expected).slice(1,-1));
+ });
+ it.each([
+  '**正常加粗** [链接](https://example.org) _斜体_ `code`',
+  '`** label: **`',
+  '```markdown\n** label: **\n```',
+  '~~~markdown\n** label: **\n~~~',
+  '```markdown\n** label: **',
+  '\\*\\* literal \\*\\*',
+  '**   **',
+  '`2 ** 3 + 4 ** 5`',
+ ])('preserves literal or already valid content: %s', text => {
+  expect(markdownPost(text).zh_cn.content[0]?.[0]?.text).toBe(text);
+ });
+ it('does not change whitespace inside the bold text or eat following text', () => {
+  expect(markdownPost('**  hello   world:  **next').zh_cn.content[0]?.[0]?.text)
+   .toBe('  **hello   world:**  next');
+ });
+});

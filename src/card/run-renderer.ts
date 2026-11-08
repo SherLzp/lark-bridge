@@ -1,3 +1,4 @@
+import { normalizeLarkMarkdown } from './markdown-format';
 import { deepMaskEmails } from './mask-email';
 import type { Block, FooterStatus, RunState, ToolEntry } from './run-state';
 import { toolBodyMd, toolHeaderText } from './tool-render';
@@ -29,7 +30,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   for (const group of groupBlocks(state.blocks)) {
     if (group.kind === 'text') {
       if (group.content.trim()) {
-        elements.push(markdown(group.content));
+        elements.push(markdown(normalizeLarkMarkdown(group.content)));
       }
     } else {
       elements.push(...renderToolGroup(group.tools, state.terminal !== 'running'));

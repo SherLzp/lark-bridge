@@ -102,3 +102,9 @@ without a returned URL is rendered as an explicit unavailable-link notice, never
 an invented link or a silently deleted citation. Native search or prior-run refs
 without source metadata need direct Markdown links from the agent. Updating the
 installed build requires restarting the bridge process before it takes effect.
+
+Lark also requires whitespace outside strong-emphasis delimiters: `**Label: **`
+becomes `**Label:** ` and `** 标签： **` becomes ` **标签：** `. The shared
+Markdown rendering helper applies this syntax repair to posts, streamed/text
+replies and answer cards. It preserves body wording, links, whitespace within
+labels and literal inline/fenced code; it does not strip Markdown wholesale.
