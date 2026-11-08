@@ -58,6 +58,10 @@ describe('Codex web citations for Lark', () => {
       { type: 'text', delta: `**Read** [direct](https://example.net).[来源](https://example.org/docs?q=a%28b%29)${literal}\n\n`, progressId: 'progress' },
     ]);
   });
+  it('preserves indented literal citation examples', () => {
+    const t = new CodexJsonlTranslator(); tool(t, source);
+    expect(complete(t, '    ' + citation)).toEqual({ type: 'final_text', content: '    ' + citation });
+  });
   it('does not share source lookups across runs', () => {
     const first = new CodexJsonlTranslator(); tool(first, source);
     expect(complete(new CodexJsonlTranslator(), citation)).toEqual({ type: 'final_text', content: '（来源链接未提供）' });

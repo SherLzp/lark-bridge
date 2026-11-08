@@ -29,7 +29,7 @@ export class CodexCitations {
 
   render(text: string): string {
     // Preserve literal citation examples inside Markdown code spans/fences.
-    return text.replace(/(`{3,})[^\n]*\n[\s\S]*?(?:\1|$)|(~{3,})[^\n]*\n[\s\S]*?(?:\2|$)|(`+)[^\n]*?\3|\uE200cite\uE202[^\uE201]*\uE201/g, token => {
+    return text.replace(/^(?: {4}|\t)[^\n]*(?:\n|$)|(`{3,})[^\n]*\n[\s\S]*?(?:\1|$)|(~{3,})[^\n]*\n[\s\S]*?(?:\2|$)|(`+)[^\n]*?\3|\uE200cite\uE202[^\uE201]*\uE201/gm, token => {
       if (!token.startsWith('\uE200cite\uE202')) return token;
       const ids = token.slice(6, -1).split('\uE202');
       const links = [...new Set(ids.map(id => this.urls.get(id)).filter((url): url is string => Boolean(url)))];
