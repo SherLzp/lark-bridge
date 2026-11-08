@@ -89,3 +89,16 @@ node dist/cli.js --help
 ```
 
 还需运行聊天回归与真实任务验证；构建、mock 测试和应用注册均不等同于实际接入完成。
+
+### Codex web citations on Lark
+
+Codex native `cite` markers are not Lark Markdown. The Codex adapter binds
+reference IDs from completed MCP source headers (including code-mode JSON
+wrappers) to HTTP(S) URLs and renders ordinary Markdown source links in both
+commentary and final answers. It preserves literal code examples and the original
+business text; tool bodies are not published to obtain references. Lookups are
+run-scoped, bounded, and reject credential-bearing or conflicting URLs. A reference
+without a returned URL is rendered as an explicit unavailable-link notice, never
+an invented link or a silently deleted citation. Native search or prior-run refs
+without source metadata need direct Markdown links from the agent. Updating the
+installed build requires restarting the bridge process before it takes effect.

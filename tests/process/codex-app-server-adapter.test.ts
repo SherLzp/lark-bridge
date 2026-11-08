@@ -12,6 +12,19 @@ afterEach(async () => {
 });
 
 describe('CodexAppServerAdapter', () => {
+  it('translates real MCP result citations before any final renderer', async () => {
+    const fake = await createFakeAppServer(false, 'complete', false, 'normal', true);
+    cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({ binary: fake.path, profileStateDir: fake.dir })
+      .run({ runId: 'citations', prompt: 'read the source', cwd: fake.dir });
+    try {
+      const iterator = run.events[Symbol.asyncIterator](); await iterator.next();
+      await run.steer?.('finish');
+      expect(await collect(iterator)).toContainEqual({ type: 'final_text', content: 'done[来源](https://example.org/reference)' });
+      expect(await run.waitForExit(1000)).toBe(true);
+    } finally { await run.stop(); }
+  });
+
   it.each(['complete', 'blocked', 'paused', 'budgetLimited', 'usageLimited', 'cleared', 'stop'])(
     'keeps an active goal alive across turns, then handles %s', async (goalEnd) => {
       const fake = await createFakeAppServer(true, goalEnd);
@@ -225,7 +238,7 @@ async function collect(iterator: AsyncIterator<AgentEvent>): Promise<AgentEvent[
   }
 }
 
-async function createFakeAppServer(goal = false, goalEnd = 'complete', safetyBlocked = false, history = 'normal'): Promise<{
+async function createFakeAppServer(goal = false, goalEnd = 'complete', safetyBlocked = false, history = 'normal', citations = false): Promise<{
   dir: string;
   path: string;
   recordPath: string;
@@ -283,7 +296,8 @@ rl.on('line', (line) => {
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'command-1', type: 'commandExecution', command: 'pwd', aggregatedOutput: '/repo\\n', exitCode: 0, status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'patch-1', type: 'fileChange', changes: [{ path: 'src/a.ts', kind: 'update' }], status: 'completed' } } });
     send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'message-1', type: 'agentMessage', text: 'working on the steer', phase: 'commentary' } } });
-    send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'message-2', type: 'agentMessage', text: 'done', phase: 'final_answer' } } });
+    if (${citations}) send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'web-result', type: 'mcpToolCall', result: { content: [{ type: 'text', text: ${JSON.stringify('Reference (https://example.org/reference)\n【turn42view0】 [wordlim: 200]')} }] } } } });
+    send({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'message-2', type: 'agentMessage', text: ${JSON.stringify(citations ? 'done\uE200cite\uE202turn42view0\uE201' : 'done')}, phase: 'final_answer' } } });
     if (${goal}) send({ method: 'thread/goal/updated', params: { threadId: 'thread-1', turnId, goal: { status: 'active' } } });
     send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } } });
     if (${goal}) {

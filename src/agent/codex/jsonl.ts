@@ -1,5 +1,6 @@
 import type { AgentEvent } from '../types';
 import { log } from '../../core/logger';
+import { CodexCitations } from './citations';
 
 export type CodexFinishReason = 'failed' | 'interrupted' | 'timeout';
 
@@ -9,6 +10,7 @@ export interface ProtocolDriftState {
 }
 
 export class CodexJsonlTranslator {
+  private readonly citations = new CodexCitations();
   private threadId: string | undefined;
   private terminal = false;
   private lastNonTerminalError: string | undefined;
@@ -131,6 +133,10 @@ export class CodexJsonlTranslator {
   private translateItemCompleted(raw: Record<string, unknown>): AgentEvent[] {
     const item = recordValue(raw.item);
     if (!item) return [];
+    if (item.type === 'mcpToolCall' || item.type === 'mcp_tool_call') {
+      this.citations.addToolResult(item.result);
+      return [];
+    }
     if (item.type === 'agent_message') {
       const message = stringValue(item.text ?? item.message);
       return message ? this.queueAgentMessage(message, item.phase, stringValue(item.id)) : [];
@@ -219,6 +225,7 @@ export class CodexJsonlTranslator {
   }
 
   private queueAgentMessage(message: string, phase?: unknown, id?: string): AgentEvent[] {
+    message = this.citations.render(message);
     // Explicit commentary is progress, not a candidate final answer. Do not wait
     // for another tool/message (which may take minutes) before forwarding it.
     if (phase === 'commentary') {
