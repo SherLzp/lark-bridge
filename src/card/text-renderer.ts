@@ -35,12 +35,12 @@ export function renderText(state: RunState): string {
   // Strip raw emails so the Feishu tenant audit doesn't reject the message
   // (see mask-email.ts). Never removes content, so emptiness checks upstream
   // still behave.
-  return maskEmails(normalizeLarkMarkdown(parts.join('\n\n')));
+  return maskEmails(parts.join('\n\n'));
 }
 
 function renderBlock(block: Block): string {
   if (block.kind === 'text') {
-    return block.content.trim();
+    return normalizeLarkMarkdown(block.content.trim());
   }
   return toolLine(block.tool);
 }

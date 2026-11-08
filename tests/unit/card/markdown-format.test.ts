@@ -30,6 +30,10 @@ describe('Lark Markdown delimiter whitespace', () => {
  ])('preserves literal or already valid content: %s', text => {
   expect(markdownPost(text).zh_cn.content[0]?.[0]?.text).toBe(text);
  });
+ it('does not repair literal command syntax inside tool summaries', () => {
+  const tool = { id: 'math', name: 'Bash', input: { command: 'echo 2 ** 3 + 4 ** 5' }, status: 'done' as const };
+  expect(renderText({ ...state(''), blocks: [{ kind: 'tool', tool }] })).toBe('> ✅ **Bash** — echo 2 ** 3 + 4 ** 5');
+ });
  it('does not change whitespace inside the bold text or eat following text', () => {
   expect(markdownPost('**  hello   world:  **next').zh_cn.content[0]?.[0]?.text)
    .toBe('  **hello   world:**  next');
