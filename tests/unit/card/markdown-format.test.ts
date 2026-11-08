@@ -27,6 +27,7 @@ describe('Lark Markdown delimiter whitespace', () => {
   '`2 ** 3 + 4 ** 5`',
   '    2 ** 3 + 4 ** 5',
   '\t** label: **',
+  '> ✅ **Bash** — echo 2 ** 3 + 4 ** 5',
  ])('preserves literal or already valid content: %s', text => {
   expect(markdownPost(text).zh_cn.content[0]?.[0]?.text).toBe(text);
  });
