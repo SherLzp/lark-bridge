@@ -58,3 +58,8 @@ it('preserves paired delimiters in link destinations and bare URLs', () => {
     expect(markdownPost(text).zh_cn.content[0]?.[0]?.text).toBe(text);
   }
 });
+it('preserves nested relative link destinations containing emphasis-like bytes', () => {
+  const text = '[来源](/archive(a(b))/item**v1.**pdf) **说明。**然后继续';
+  expect(markdownPost(text).zh_cn.content[0]?.[0]?.text)
+    .toBe('[来源](/archive(a(b))/item**v1.**pdf) **说明。** 然后继续');
+});
