@@ -40,3 +40,21 @@ describe('Lark Markdown delimiter whitespace', () => {
    .toBe('  **hello   world:**  next');
  });
 });
+
+it('separates a punctuation-ending strong span from adjacent Chinese prose', () => {
+  expect(markdownPost('**税额可能增加。**若跨地区，另行处理。').zh_cn.content[0]?.[0]?.text)
+    .toBe('**税额可能增加。** 若跨地区，另行处理。');
+  expect(markdownPost('**请说明这三点？**就能确定范围。').zh_cn.content[0]?.[0]?.text)
+    .toBe('**请说明这三点？** 就能确定范围。');
+});
+it('separates punctuation-starting emphasis without touching literals or links', () => {
+  expect(markdownPost('参见**「说明」**正文').zh_cn.content[0]?.[0]?.text)
+    .toBe('参见 **「说明」** 正文');
+  expect(markdownPost('`**税额。**若` [来源](https://example.org/a**b)').zh_cn.content[0]?.[0]?.text)
+    .toBe('`**税额。**若` [来源](https://example.org/a**b)');
+});
+it('preserves paired delimiters in link destinations and bare URLs', () => {
+  for (const text of ['[来源](/a**b.**c)', 'https://example.org/a**b.**c', '<https://example.org/a**b.**c>']) {
+    expect(markdownPost(text).zh_cn.content[0]?.[0]?.text).toBe(text);
+  }
+});
