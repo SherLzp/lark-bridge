@@ -12,6 +12,11 @@ afterEach(async () => {
 });
 
 describe('CodexAppServerAdapter', () => {
+  it('rejects a fork without a source before spawning', () => {
+    expect(() => new CodexAppServerAdapter({ binary: '/nonexistent', profileStateDir: '/tmp' }).run({
+      runId: 'invalid-fork', prompt: 'objective', cwd: '/repo', forkSession: true,
+    })).toThrow('fork requires a source threadId');
+  });
   it('translates real MCP result citations before any final renderer', async () => {
     const fake = await createFakeAppServer(false, 'complete', false, 'normal', true);
     cleanups.push(fake.dir);
@@ -64,18 +69,51 @@ describe('CodexAppServerAdapter', () => {
     },
   );
 
-  it('stops a safety-blocked thread after read-only inspection, before resume or turn start', async () => {
+  it.each([false, true])('stops a safety-blocked thread before resume/fork/start (fork=%s)', async (forkSession) => {
     const fake = await createFakeAppServer(false, 'complete', true);
     cleanups.push(fake.dir);
     const run = new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
-      .run({runId:'blocked-run',prompt:'continue',cwd:fake.dir,threadId:'thread-1'});
+      .run({runId:'blocked-run',prompt:'continue',cwd:fake.dir,threadId:'thread-1',forkSession});
     try {
       const events = await collect(run.events[Symbol.asyncIterator]());
       expect(events.at(-1)).toMatchObject({type:'error',code:'misalignment_policy_violation'});
+      if (forkSession) expect(events.some(event => event.type === 'system')).toBe(false);
       expect(await run.waitForExit(1000)).toBe(true);
       const record = JSON.parse(await readFile(fake.recordPath,'utf8'));
       expect(record.requests.map((r:{method:string})=>r.method))
         .toEqual(['initialize','initialized','thread/read','thread/turns/list','thread/turns/list']);
+    } finally { await run.stop(); }
+  });
+
+  it('forks context into a new native thread without resuming or modifying the source', async () => {
+    const fake = await createFakeAppServer(); cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
+      .run({runId:'fork-run',prompt:'scheduled objective',cwd:fake.dir,threadId:'thread-1',forkSession:true});
+    try {
+      const events = await collect(run.events[Symbol.asyncIterator]());
+      expect(events).toContainEqual({ type: 'system', threadId: 'thread-fork' });
+      expect(events.at(-1)).toMatchObject({ type: 'done', threadId: 'thread-fork' });
+      expect(await run.waitForExit(1000)).toBe(true);
+      const record = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+      expect(record.requests.map((r: {method:string}) => r.method))
+        .toEqual(['initialize','initialized','thread/read','thread/turns/list','thread/turns/list','thread/fork','turn/start']);
+      expect(record.requests.find((r: {method:string}) => r.method === 'thread/fork').params)
+        .toMatchObject({threadId:'thread-1',excludeTurns:true,cwd:fake.dir});
+      expect(record.requests.at(-1).params.threadId).toBe('thread-fork');
+    } finally { await run.stop(); }
+  });
+
+  it.each(['forkError', 'sameForkId'])('fails closed on %s without falling back to the source', async history => {
+    const fake = await createFakeAppServer(false, 'complete', false, history); cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
+      .run({runId:'fork-failed',prompt:'scheduled objective',cwd:fake.dir,threadId:'thread-1',forkSession:true});
+    try {
+      const events = await collect(run.events[Symbol.asyncIterator]());
+      expect(events.at(-1)).toMatchObject({type:'error'});
+      expect(events.some(event => event.type === 'system')).toBe(false);
+      expect(await run.waitForExit(1000)).toBe(true);
+      const record = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+      expect(record.requests.some((r: {method:string}) => ['thread/start','thread/resume','turn/start'].includes(r.method))).toBe(false);
     } finally { await run.stop(); }
   });
 
@@ -101,17 +139,17 @@ describe('CodexAppServerAdapter', () => {
     } finally { await run.stop(); }
   });
 
-  it.each(['malformed', 'invalidTurn', 'cycle', 'readError', 'wrongThread'])(
-    'does not resume when paginated history is %s', async history => {
+  it.each(['malformed', 'invalidTurn', 'cycle', 'readError', 'wrongThread'].flatMap(history => [false, true].map(forkSession => ({history, forkSession}))))(
+    'does not resume/fork when paginated history is $history (fork=$forkSession)', async ({history, forkSession}) => {
       const fake = await createFakeAppServer(false, 'complete', false, history);
       cleanups.push(fake.dir);
       const run = new CodexAppServerAdapter({binary:fake.path,profileStateDir:fake.dir})
-        .run({runId:'incomplete-run',prompt:'continue',cwd:fake.dir,threadId:'thread-1'});
+        .run({runId:'incomplete-run',prompt:'continue',cwd:fake.dir,threadId:'thread-1',forkSession});
       try {
         expect((await collect(run.events[Symbol.asyncIterator]())).at(-1)).toMatchObject({type:'error'});
         expect(await run.waitForExit(1000)).toBe(true);
         const record=JSON.parse(await readFile(fake.recordPath,'utf8'));
-        expect(record.requests.some((r:{method:string})=>['thread/resume','turn/start'].includes(r.method))).toBe(false);
+        expect(record.requests.some((r:{method:string})=>['thread/resume','thread/fork','turn/start'].includes(r.method))).toBe(false);
         expect(record.requests.length).toBeLessThanOrEqual(5);
       } finally { await run.stop(); }
     },
@@ -272,8 +310,12 @@ rl.on('line', (line) => {
     send({id:message.id,result:{data,nextCursor:!older || ${history === 'cycle'} ? 'older' : null}});
   } else if (message.method === 'thread/start' || message.method === 'thread/resume') {
     send({ id: message.id, result: { thread: { id: 'thread-1' }, model: message.params.model, modelProvider: message.params.modelProvider, reasoningEffort: message.params.config?.model_reasoning_effort } });
+  } else if (message.method === 'thread/fork') {
+    if (${history === 'forkError'}) return send({id:message.id,error:{code:-32000,message:'fork unavailable'}});
+    send({id:message.id,result:{thread:{id:${JSON.stringify(history === 'sameForkId' ? 'thread-1' : 'thread-fork')}}}});
   } else if (message.method === 'turn/start') {
     send({ id: message.id, result: { turn: { id: 'turn-1' } } });
+    if (message.params.threadId === 'thread-fork') send({method:'turn/completed',params:{threadId:'thread-fork',turn:{id:'turn-1',status:'completed'}}});
     if (${safetyBlocked}) send({method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'failed',error:{message:'provider safety stop',codexErrorInfo:'misalignmentPolicyViolation'}}}});
   } else if (message.method === 'turn/interrupt') {
     send({ id: message.id, result: {} });

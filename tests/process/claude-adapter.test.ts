@@ -12,6 +12,11 @@ interface FakeBinary {
 }
 
 describe('ClaudeAdapter process contract', () => {
+  it('rejects a fork without a source before spawning', () => {
+    expect(() => new ClaudeAdapter({ binary: '/nonexistent' }).run({
+      runId: 'invalid-fork', prompt: 'objective', cwd: '/repo', forkSession: true,
+    })).toThrow('fork requires a source sessionId');
+  });
   const cleanup: string[] = [];
 
   afterEach(async () => {
@@ -103,7 +108,7 @@ describe('ClaudeAdapter process contract', () => {
     });
   });
 
-  it('passes resume and model after the base CLI contract', async () => {
+  it.each([false, true])('passes native resume/fork and model (fork=%s)', async (forkSession) => {
     const fake = await createFakeClaude({
       lines: [{ type: 'result', session_id: 'sess-resumed' }],
     });
@@ -114,6 +119,7 @@ describe('ClaudeAdapter process contract', () => {
       prompt: 'continue',
       cwd: fake.dir,
       sessionId: 'sess-old',
+      forkSession,
       model: 'sonnet',
     });
 
@@ -122,7 +128,8 @@ describe('ClaudeAdapter process contract', () => {
     ]);
     const record = await readRecord(fake.recordPath);
 
-    expect(record.argv.slice(-4)).toEqual(['--resume', 'sess-old', '--model', 'sonnet']);
+    const expected = ['--resume', 'sess-old', ...(forkSession ? ['--fork-session'] : []), '--model', 'sonnet'];
+    expect(record.argv.slice(-expected.length)).toEqual(expected);
     expect(record.argv[5]).toBe('bypassPermissions');
   });
 

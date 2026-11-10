@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { buildCodexArgs } from '../../../src/agent/codex/argv.js';
 
 describe('Codex argv contract', () => {
+  it('rejects a fork without a source rather than silently starting empty', () => {
+    expect(() => buildCodexArgs({ cwd: '/repo', sandbox: 'read-only', forkSession: true }))
+      .toThrow('fork requires a source threadId');
+  });
   it('builds the fresh exec argv without putting the prompt in argv', () => {
     expect(buildCodexArgs({ cwd: '/repo', sandbox: 'read-only' })).toEqual([
       'exec',

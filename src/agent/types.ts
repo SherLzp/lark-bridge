@@ -35,6 +35,8 @@ export interface AgentRunOptions {
   cwd?: string;
   sessionId?: string;
   threadId?: string;
+  /** Copy the supplied native session/thread history into a new session. */
+  forkSession?: boolean;
   model?: string;
   modelProvider?: string;
   reasoningEffort?: string;

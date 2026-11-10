@@ -1,3 +1,5 @@
+import { codexCapability } from '../../../src/agent/capability';
+import { startRunFlow, recordRunSessionEvent } from '../../../src/bot/run-flow';
 import type { LarkChannel } from '@larksuite/channel';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -39,18 +41,125 @@ describe('scheduled local dispatch', () => {
     const result = await runScheduledJob(h.job, h.deps, new AbortController().signal);
     expect(result).toMatchObject({ status: 'completed', messageId: 'sent-1' });
     expect(h.agent.runOptions[0]?.cwd).toBe(h.job.binding.cwd);
+    expect(h.agent.runOptions[0]?.forkSession).not.toBe(true);
     expect(h.agent.runOptions[0]?.prompt).toContain('"source":"schedule"');
     expect(h.send).toHaveBeenCalledWith('oc_chat', { markdown: 'verified local result' }, undefined);
     h.agent.setEvents([{ type: 'final_text', content: 'next' }, { type: 'done', terminationReason: 'normal' }]);
     expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).status).toBe('completed');
     expect(h.agent.runOptions[1]?.threadId).toBe('thread-local');
   });
-  it('defers a busy conversation without interrupting it', async () => {
+  it('does not defer scheduled work behind an active IM conversation', async () => {
     const h = await harness();
     const release = h.activeRuns.reserve('oc_chat')!;
+    expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).status).toBe('completed');
+    expect(h.agent.runOptions).toHaveLength(1);
+    release();
+  });
+  it('still defers overlapping executions of the same schedule', async () => {
+    const h = await harness();
+    const release = h.activeRuns.reserve(`schedule:${h.job.id}`)!;
     expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).status).toBe('deferred');
     expect(h.agent.runOptions).toHaveLength(0);
     release();
+  });
+  it('forks the originating chat context once, preserving its workspace and IM session', async () => {
+    const h = await harness();
+    const interactive = await manual(h);
+    if (!interactive.ok) throw new Error('interactive run rejected');
+    for await (const event of interactive.execution.subscribe()) {
+      recordRunSessionEvent({ scopeId: 'oc_chat', sessions: h.deps.sessions,
+        sessionCatalog: h.deps.sessionCatalog, capability: codexCapability(h.cfg), policy: interactive.policy, event });
+    }
+    h.cfg.workspaces.default = '/missing-profile-default';
+    h.deps.workspaces.setCwd('oc_chat', h.job.binding.cwd);
+    h.agent.setEvents([{ type: 'system', threadId: 'thread-schedule' },
+      { type: 'final_text', content: 'schedule result' }, { type: 'done', terminationReason: 'normal' }]);
+    expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).status).toBe('completed');
+    expect(h.agent.runOptions[1]).toMatchObject({ threadId: 'thread-local', forkSession: true });
+    expect(h.agent.runOptions[1]?.cwd).toBe(h.job.binding.cwd);
+    h.agent.setEvents([{ type: 'done', terminationReason: 'normal' }]);
+    const nextInteractive = await manual(h);
+    if (!nextInteractive.ok) throw new Error('interactive resume rejected');
+    expect(h.agent.runOptions[2]?.threadId).toBe('thread-local');
+    expect(h.agent.runOptions[2]?.forkSession).not.toBe(true);
+    for await (const _event of nextInteractive.execution.subscribe()) { /* finish */ }
+    expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).status).toBe('failed');
+    // Even a run without a final answer must resume only the schedule's session.
+    expect(h.agent.runOptions[3]?.threadId).toBe('thread-schedule');
+    expect(h.agent.runOptions[3]?.forkSession).not.toBe(true);
+  });
+  it('routes follow-ups and IM stop only to IM while a schedule is running', async () => {
+    const h = await harness();
+    const steers = vi.fn(async () => true);
+    const agent = new FakeAgentAdapter({ id: 'codex', holdOpen: true, steer: steers, events: [
+      [{ type: 'system', threadId: 'thread-schedule' }, { type: 'final_text', content: 'scheduled result' }],
+      [{ type: 'system', threadId: 'thread-im' }],
+    ] });
+    h.deps.executor = new RunExecutor({ agent, activeRuns: h.activeRuns, pool: new ProcessPool(() => 2) });
+    const cancel = new AbortController();
+    const scheduled = runScheduledJob(h.job, h.deps, cancel.signal);
+    cleanup.push(async () => { cancel.abort(); await scheduled; });
+    await vi.waitFor(() => expect(agent.runs).toHaveLength(1));
+    expect(await h.activeRuns.steerFollowUp('oc_chat', 'new human request')).toBe(false);
+    expect(steers).not.toHaveBeenCalled();
+    const interactive = await manual(h);
+    expect(interactive.ok).toBe(true);
+    if (!interactive.ok) throw new Error('IM blocked by schedule');
+    const drained = (async () => { for await (const _event of interactive.execution.subscribe()) { /* finish */ } })();
+    expect(await h.activeRuns.steerFollowUp('oc_chat', 'IM follow-up')).toBe(true);
+    expect(steers).toHaveBeenCalledTimes(1);
+    expect(steers).toHaveBeenCalledWith('IM follow-up', undefined);
+    expect(h.activeRuns.interrupt('oc_chat')).toBe(true);
+    await drained;
+    expect(agent.runs[0]?.stopped).toBe(false);
+    expect(agent.runs[1]?.stopped).toBe(true);
+    agent.runs[0]!.complete();
+    expect((await scheduled).status).toBe('completed');
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(h.send).toHaveBeenCalledWith('oc_chat', { markdown: 'scheduled result' }, undefined);
+  });
+  it('keeps different schedules in the same chat on different session histories', async () => {
+    const h = await harness();
+    await runScheduledJob(h.job, h.deps, new AbortController().signal);
+    h.agent.setEvents([{ type: 'system', threadId: 'thread-second-schedule' },
+      { type: 'final_text', content: 'second' }, { type: 'done', terminationReason: 'normal' }]);
+    await runScheduledJob({ ...h.job, id: 'second-schedule' }, h.deps, new AbortController().signal);
+    expect(h.agent.runOptions[1]?.threadId).toBeUndefined();
+    h.agent.setEvents([{ type: 'final_text', content: 'first again' }, { type: 'done', terminationReason: 'normal' }]);
+    await runScheduledJob(h.job, h.deps, new AbortController().signal);
+    expect(h.agent.runOptions[2]?.threadId).toBe('thread-local');
+  });
+  it('never inherits history from another workspace or policy', async () => {
+    const h = await harness();
+    const interactive = await manual(h);
+    if (!interactive.ok) throw new Error('interactive run rejected');
+    for await (const _event of interactive.execution.subscribe()) { /* finish */ }
+    h.deps.sessionCatalog!.upsertActive({ scopeId: 'oc_chat', agentId: 'codex',
+      cwdRealpath: '/another-workspace', policyFingerprint: interactive.policy.policyFingerprint,
+      threadId: 'other-workspace-history' });
+    h.deps.sessionCatalog!.upsertActive({ scopeId: 'oc_chat', agentId: 'codex',
+      cwdRealpath: h.job.binding.cwd, policyFingerprint: 'different-policy', threadId: 'other-policy-history' });
+    await runScheduledJob(h.job, h.deps, new AbortController().signal);
+    expect(h.agent.runOptions[1]?.threadId).toBeUndefined();
+    expect(h.agent.runOptions[1]?.forkSession).not.toBe(true);
+  });
+  it('isolates Claude legacy session storage as well as the catalog', async () => {
+    const h = await harness();
+    h.cfg.agentKind = 'claude';
+    h.deps.sessions.set('oc_chat', 'session-im', h.job.binding.cwd);
+    h.job.binding.agentKind = 'claude';
+    const agent = new FakeAgentAdapter({ id: 'claude', events: [
+      { type: 'system', sessionId: 'session-schedule' }, { type: 'text', delta: 'result' },
+      { type: 'done', terminationReason: 'normal' },
+    ] });
+    h.deps.executor = new RunExecutor({ agent, activeRuns: h.activeRuns, pool: new ProcessPool(() => 2) });
+    expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).status).toBe('completed');
+    expect(agent.runOptions[0]).toMatchObject({ sessionId: 'session-im', forkSession: true });
+    expect(h.deps.sessions.resumeFor('oc_chat', h.job.binding.cwd)).toBe('session-im');
+    expect(h.deps.sessions.resumeFor(`schedule:${h.job.id}`, h.job.binding.cwd)).toBe('session-schedule');
+    await runScheduledJob(h.job, h.deps, new AbortController().signal);
+    expect(agent.runOptions[1]?.sessionId).toBe('session-schedule');
+    expect(agent.runOptions[1]?.forkSession).not.toBe(true);
   });
   it('rechecks current permission and workspace, not the creation-time grant', async () => {
     const h = await harness();
@@ -84,3 +193,10 @@ describe('scheduled local dispatch', () => {
     expect((await runScheduledJob(h.job, h.deps, new AbortController().signal)).error).toBe('delivery_receipt_missing');
   });
 });
+
+function manual(h: Awaited<ReturnType<typeof harness>>) {
+  return startRunFlow({ scopeId: 'oc_chat', scope: { source: 'im', chatId: 'oc_chat', actorId: 'ou_user' },
+    prompt: 'human request', attachments: [], access: { ok: true, reason: 'allowed-user' },
+    capability: codexCapability(h.cfg), profileConfig: h.cfg, sessions: h.deps.sessions,
+    sessionCatalog: h.deps.sessionCatalog, workspaces: h.deps.workspaces, executor: h.deps.executor, now: Date.now() });
+}

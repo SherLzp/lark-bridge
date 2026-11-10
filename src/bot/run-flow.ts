@@ -23,6 +23,8 @@ import type { WorkspaceStore } from '../workspace/store';
 
 export interface StartRunFlowInput {
   scopeId: string;
+  /** Inherit workspace and fork initial context, without sharing execution or writes. */
+  originScopeId?: string;
   scope: ScopeContext;
   prompt: string;
   attachments: AgentAttachment[];
@@ -77,7 +79,7 @@ export interface RecordRunSessionEventInput {
 
 export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFlowResult> {
   const requestedCwd =
-    input.workspaces.cwdFor(input.scopeId) ?? input.profileConfig.workspaces.default ?? '';
+    input.workspaces.cwdFor(input.originScopeId ?? input.scopeId) ?? input.profileConfig.workspaces.default ?? '';
   const workspace = await resolveWorkingDirectory(requestedCwd);
   if (!workspace.ok) {
     return {
@@ -114,9 +116,12 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   let resumeFrom: string | undefined;
   let sessionId: string | undefined;
   let threadId: string | undefined;
-  if (input.sessionCatalog) {
-    const catalogEntry = input.sessionCatalog.activeFor({
-      scopeId: input.scopeId,
+  let forkSession = false;
+  const scopes = [input.scopeId];
+  if (input.originScopeId && input.originScopeId !== input.scopeId) scopes.push(input.originScopeId);
+  for (const scopeId of scopes) {
+    const catalogEntry = input.sessionCatalog?.activeFor({
+      scopeId,
       agentId: input.capability.agentId,
       cwdRealpath: workspace.cwdRealpath,
       policyFingerprint: policy.policyFingerprint,
@@ -128,13 +133,17 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       threadId = catalogEntry.threadId;
       resumeFrom = threadId;
     }
-  }
-  if (!resumeFrom && input.capability.agentId === 'claude') {
-    resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath);
-    sessionId = resumeFrom;
-    const stale = input.sessions.getRaw(input.scopeId);
-    if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
-      input.sessions.clear(input.scopeId);
+    if (!resumeFrom && input.capability.agentId === 'claude') {
+      resumeFrom = input.sessions.resumeFor(scopeId, workspace.cwdRealpath);
+      sessionId = resumeFrom;
+      const stale = input.sessions.getRaw(scopeId);
+      if (scopeId === input.scopeId && !resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
+        input.sessions.clear(scopeId);
+      }
+    }
+    if (resumeFrom) {
+      forkSession = scopeId !== input.scopeId;
+      break;
     }
   }
 
@@ -145,6 +154,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       policy,
       sessionId,
       threadId,
+      forkSession,
       ...resolveRunModel(input.profileConfig.agentKind, input.profileConfig.preferences,
         'chatId' in input.scope ? input.scope.chatId : undefined),
       images:

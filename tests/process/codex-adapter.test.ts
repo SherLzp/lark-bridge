@@ -147,7 +147,7 @@ describe('CodexAdapter process contract', () => {
     expect(record.env.CODEX_HOME).toBeUndefined();
   });
 
-  it('passes image paths and resume thread through the Codex argv contract', async () => {
+  it.each([false, true])('passes image paths and native resume/fork (fork=%s)', async (forkSession) => {
     const fake = await createFakeCodex({
       lines: [{ type: 'turn.completed' }],
     });
@@ -164,6 +164,7 @@ describe('CodexAdapter process contract', () => {
       prompt: 'continue',
       cwd,
       threadId: 'thread-old',
+      forkSession,
       images: [image],
     });
 
@@ -176,9 +177,12 @@ describe('CodexAdapter process contract', () => {
         cwd,
         sandbox: 'workspace-write',
         threadId: 'thread-old',
+        forkSession,
         images: [image],
       }),
     );
+    expect(record.argv).toContain(forkSession ? 'fork' : 'resume');
+    expect(record.argv).not.toContain(forkSession ? 'resume' : 'fork');
   });
 
   it('lets per-run policy sandbox override the adapter default', async () => {

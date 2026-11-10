@@ -420,8 +420,22 @@ lark-channel-bridge schedule cancel SCHEDULE_ID --message-id om_CURRENT_USER_MES
   proves registration in Temporal, not task completion. IDs are deduplicated
   while Temporal retains their workflow chain. Closed history/list entries follow
   the existing namespace retention; this is not an indefinite audit archive.
+- Each schedule uses its own `schedule:<schedule ID>` execution and Agent session.
+  Its first execution forks the origin's currently compatible Agent history
+  (same Agent, workspace and policy), using native Codex `thread/fork` / `exec fork`
+  or Claude `--fork-session`. If no compatible history exists, it starts from the
+  required self-contained objective. An attempted fork failure does not silently
+  fall back to an empty session or resume the source. Safety-stop checks still apply.
+  Recurrences resume only that schedule, retaining its previous results; interactive messages, follow-ups and
+  `/stop` stay on the ordinary chat/topic path. Cancel schedules with `schedule cancel`.
+  Workspace, model routing, permissions and outbound destination still come from
+  the authorized origin; its interactive history is read-only context and is never
+  resumed or overwritten by the schedule. This is a first-execution snapshot, not
+  a live subscription to later chat messages. Change an existing objective by
+  canceling and recreating the schedule. Native fork support is required in the CLI.
 - Offline or restarted Bridge nodes execute waiting work when their worker
-  returns. Busy conversations defer via a durable Temporal timer, not interruption.
+  returns. An overlapping execution of the same schedule or a full shared process
+  pool defers via a durable Temporal timer, without interrupting other runs.
   Current permission, Agent kind and workspace are checked again before execution;
   changes may block old jobs. Topic replies keep their original topic anchor.
 - A signed job is bound to its workflow ID and local queue; arbitrary submissions

@@ -85,6 +85,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
 
   run(options: AgentRunOptions): AgentRun {
     if (!options.cwd) throw new Error('cwd is required for CodexAppServerAdapter.run');
+    if (options.forkSession && !options.threadId) throw new Error('fork requires a source threadId');
     return new CodexAppServerRun(
       this.options,
       { ...options, cwd: options.cwd },
@@ -272,13 +273,13 @@ class CodexAppServerRun implements AgentRun {
       const blocked = history.turns.find(turn => isCodexSafetyStop(turn.error));
       if (blocked) {
         this.threadId = this.options.threadId;
-        this.publish(this.translator.translate({type:'thread.started',thread_id:this.threadId}));
+        if (!this.options.forkSession) this.publish(this.translator.translate({type:'thread.started',thread_id:this.threadId}));
         this.finishTurn({status:'failed',error:blocked.error});
         return;
       }
     }
     const thread = this.options.threadId
-      ? await this.request('thread/resume', this.threadParams(this.options.threadId))
+      ? await this.request(this.options.forkSession ? 'thread/fork' : 'thread/resume', this.threadParams(this.options.threadId))
       : await this.request('thread/start', this.threadParams());
     const selected = recordValue(thread);
     if (this.options.modelProvider && (selected?.modelProvider !== this.options.modelProvider
@@ -290,6 +291,9 @@ class CodexAppServerRun implements AgentRun {
       model: selected?.model, modelProvider: selected?.modelProvider, reasoningEffort: selected?.reasoningEffort,
     });
     this.threadId = requiredString(recordValue(thread)?.thread, 'thread.id', 'id');
+    if (this.options.forkSession && this.threadId === this.options.threadId) {
+      throw new Error('Codex fork reused the source thread; refusing shared execution');
+    }
     this.publish(
       this.translator.translate({ type: 'thread.started', thread_id: this.threadId }),
     );

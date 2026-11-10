@@ -20,6 +20,7 @@ export interface SubmitRunInput {
   policy: RunPolicyAllow;
   sessionId?: string;
   threadId?: string;
+  forkSession?: boolean;
   model?: string;
   modelProvider?: string;
   reasoningEffort?: string;
@@ -102,6 +103,7 @@ export class RunExecutor {
       cwd: input.policy.cwdRealpath,
       sessionId: input.sessionId,
       threadId: input.threadId,
+      forkSession: input.forkSession,
       model: input.model,
       modelProvider: input.modelProvider,
       reasoningEffort: input.reasoningEffort,

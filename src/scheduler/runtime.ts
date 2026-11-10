@@ -48,15 +48,18 @@ export async function runScheduledJob(job: ScheduleJob, deps: SchedulerDeps, sig
   if (signal.aborted) return { status: 'canceled' };
   const cfg = deps.controls.profileConfig;
   const capability = cfg.agentKind === 'codex' ? codexCapability(cfg) : claudeCapability(cfg);
+  const executionScopeId = `schedule:${job.id}`;
   const flow = await startRunFlow({
-    scopeId: current.scopeId,
-    // Origin remains IM for session/policy identity; the prompt and receipt record the scheduled trigger.
+    scopeId: executionScopeId,
+    originScopeId: current.scopeId,
+    // Keep the authorized IM origin, but never resume or steer its interactive session.
     scope: { source: 'im', chatId: current.chatId, actorId: current.actorId, ...(current.threadId ? { threadId: current.threadId } : {}) },
     prompt: buildAgentPrompt({
       context: { chatId: current.chatId, chatType: current.chatType, senderId: current.actorId,
         botOpenId: deps.channel.botIdentity?.openId, threadId: current.threadId, source: 'schedule' },
       instructions: [
         `This is a previously authorized local scheduled task: ${job.id}. Execute the objective below in this conversation.`,
+        'This session is dedicated to this schedule. Inherited chat history is reference context; execute only this objective, not unrelated unfinished chat requests. Later chat messages do not steer this run.',
         'Scheduling is not new permission: recheck live authority for external effects. Do not create another schedule unless the objective explicitly authorizes it.',
       ], userInput: job.spec.objective,
     }),
@@ -76,7 +79,7 @@ export async function runScheduledJob(job: ScheduleJob, deps: SchedulerDeps, sig
   let finalText = '';
   try {
     for await (const event of execution.subscribe()) {
-      recordRunSessionEvent({ scopeId: current.scopeId, sessions: deps.sessions, sessionCatalog: deps.sessionCatalog, capability, policy: flow.policy, event });
+      recordRunSessionEvent({ scopeId: executionScopeId, sessions: deps.sessions, sessionCatalog: deps.sessionCatalog, capability, policy: flow.policy, event });
       if (event.type === 'text') text += event.delta;
       if (event.type === 'final_text') finalText = event.content;
       if (event.type === 'done') normal = event.terminationReason === 'normal';
