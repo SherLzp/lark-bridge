@@ -89,6 +89,8 @@ export interface AppAccess {
   chatRequireMention?: Record<string, boolean>;
 }
 
+export type CodexServiceTier = 'default' | 'priority' | 'fast' | 'ultrafast';
+
 export interface AppPreferences {
   /** Reply rendering mode for IM (group/p2p) messages. Default 'card'. */
   messageReply?: MessageReplyMode;
@@ -126,6 +128,8 @@ export interface AppPreferences {
     reasoningEffort?: string;
     modelCatalog?: string;
   }>;
+  /** Explicit Codex speed per chat. 'default' disables acceleration even on a resumed thread. */
+  chatServiceTiers?: Record<string, CodexServiceTier>;
   /**
    * Whether to send a separate Lark COT process message before the final
    * answer. `brief` mirrors the lightweight tool/progress visibility from

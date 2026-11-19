@@ -7,9 +7,14 @@ import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import {
   DEFAULT_MODEL,
+  chatServiceTier,
   modelLabel,
   normalizeModelSelection,
+  resolveRunModel,
+  serviceTierMode,
+  speedLabel,
   supportedModels,
+  type CodexSpeed,
   type ModelRoute,
   type AgentModelCatalog,
 } from '../agent/models';
@@ -33,7 +38,7 @@ import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
 import { requestScopeGrantLink } from '../bot/wizard';
 import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
 import { helpCard, resumeCard, statusCard, workspacesCard } from '../card/templates';
-import type { AppConfig, AppPreferences, MessageReplyMode, TenantBrand } from '../config/schema';
+import type { AppConfig, AppPreferences, CodexServiceTier, MessageReplyMode, TenantBrand } from '../config/schema';
 import {
   getAgentStopGraceMs,
   getCotMessages,
@@ -189,6 +194,8 @@ const handlers: Record<string, Handler> = {
   '/stop': handleStop,
   '/timeout': handleTimeout,
   '/model': handleModel,
+  '/fast': (args, ctx) => handleSpeed('fast', args, ctx),
+  '/ultrafast': (args, ctx) => handleSpeed('ultrafast', args, ctx),
   '/ps': handlePs,
   '/exit': handleExit,
   '/doctor': handleDoctor,
@@ -219,6 +226,8 @@ const ADMIN_COMMANDS = new Set([
   // Switching a chat's model changes what the account is billed and which
   // provider processes the conversation — owner/admin only.
   '/model',
+  '/fast',
+  '/ultrafast',
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
@@ -247,12 +256,15 @@ async function handleTask(args: string, ctx: CommandContext): Promise<void> {
   await reply(ctx, '用法：`/task` · `/task status` · `/task stop <任务 GUID>`');
 }
 
+export const SPEED_COMMAND_PREFIX = /^\/(fast|ultra\s*fast)(?=\s|$)/i;
+
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   const trimmed = ctx.msg.content.trim();
   if (!trimmed.startsWith('/')) return false;
   const parts = trimmed.split(/\s+/);
-  const cmd = parts[0] ?? '';
-  const args = parts.slice(1).join(' ');
+  const speed = SPEED_COMMAND_PREFIX.exec(trimmed);
+  const cmd = speed ? (speed[1]?.toLowerCase() === 'fast' ? '/fast' : '/ultrafast') : parts[0] ?? '';
+  const args = speed ? trimmed.slice(speed[0].length).trim() : parts.slice(1).join(' ');
   const h = handlers[cmd];
   if (!h) return false;
   if (
@@ -972,7 +984,7 @@ async function handleTimeout(args: string, ctx: CommandContext): Promise<void> {
  *
  * The route is stored per chatId in `preferences.chatModelOverrides`, the same
  * shape an operator writes by hand, so it survives restarts. Because
- * `savePreferencesConfig` refreshes `controls.profileConfig` in place — the
+ * the locked update refreshes `controls.profileConfig` in place — the
  * object the run flow resolves its route from — the next message in this chat
  * already runs on the new route; no bridge restart is involved.
  */
@@ -996,6 +1008,7 @@ const MODEL_USAGE = [
   '- `/model <模型名>` 使用该模型的默认思考程度',
   '- `/model <slug> <provider> [effort]` 兼容原有 provider 写法',
   '- `/model default` 恢复账号默认',
+  '- `/Fast` / `/Ultra Fast` 开关本对话的 Codex 加速（以当前可用能力为准）',
   '',
   '路由按 chat(群/私聊)保存,对本对话的后续消息立即生效,不需要重启 bridge。',
 ].join('\n');
@@ -1091,7 +1104,7 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   if (parsed.action === 'show') {
     const choices = catalog.models.map((model) =>
       `- \`${model.model}\`：${model.efforts.join(' / ')}（默认 ${model.defaultEffort}）`);
-    await reply(ctx, `${describeModelRoute(ctx, overrides[chatId])}\n\n可选模型与思考程度：\n${choices.join('\n')}\n\n${MODEL_USAGE}`);
+    await reply(ctx, `${describeModelRoute(ctx, overrides[chatId])}\n速度：${speedLabel(chatServiceTier(preferences, chatId))}\n\n可选模型与思考程度：\n${choices.join('\n')}\n\n${MODEL_USAGE}`);
     return;
   }
   if (parsed.action === 'error') {
@@ -1099,29 +1112,29 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
 
-  const nextOverrides = { ...overrides };
-  if (parsed.action === 'clear') {
-    delete nextOverrides[chatId];
-  } else {
-    nextOverrides[chatId] = { ...parsed.route, model: parsed.route.model!, modelProvider: parsed.route.modelProvider! };
+  const route = parsed.action === 'set' ? parsed.route : undefined;
+  let speedReset = false;
+  const saved = await configOps.updateChatRoutingPreferences(ctx.controls, (profile) => {
+    if (profile.agentKind !== 'codex' || !canRunAdminCommand(profile, ctx.controls, ctx.msg.senderId).ok) return;
+    const nextOverrides = { ...profile.preferences.chatModelOverrides };
+    const previous = nextOverrides[chatId];
+    if (route) nextOverrides[chatId] = { ...route, model: route.model!, modelProvider: route.modelProvider! };
+    else delete nextOverrides[chatId];
+    const currentTier = chatServiceTier(profile.preferences, chatId);
+    speedReset = Boolean(currentTier && currentTier !== 'default' && (
+      previous?.model !== route?.model || previous?.modelProvider !== route?.modelProvider
+      || previous?.modelCatalog !== route?.modelCatalog
+    ));
+    return {
+      chatModelOverrides: nextOverrides,
+      ...(speedReset ? { chatServiceTiers: { ...profile.preferences.chatServiceTiers, [chatId]: 'default' } } : {}),
+    };
+  });
+  if (!saved) {
+    await reply(ctx, '❌ 当前权限或 agent 已改变，未修改模型。');
+    return;
   }
-
-  // Keep the key present even when empty: `savePreferencesConfig` merges the
-  // stored preferences under ours, so a missing key would resurrect the route
-  // we just cleared.
-  const nextPreferences: AppPreferences = {
-    ...preferences,
-    chatModelOverrides: nextOverrides,
-  };
-  await savePreferencesConfig(
-    ctx,
-    nextPreferences,
-    getRequireMentionInGroup(ctx.controls.cfg),
-    ctx.controls.profileConfig.larkCli.identityPreset,
-    ctx.controls.profileConfig.mode,
-  );
-
-  const route = nextOverrides[chatId];
+  const speedNote = speedReset ? ' 已恢复标准速度；可按新模型重新开启加速。' : '';
   log.info('command', 'model-route', {
     chatId,
     action: parsed.action,
@@ -1130,14 +1143,76 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
     reasoningEffort: route?.reasoningEffort,
   });
   if (!route) {
-    await reply(ctx, '✅ 已恢复账号默认模型,下一条消息生效。');
+    await reply(ctx, `✅ 已恢复账号默认模型,下一条消息生效。${speedNote}`);
     return;
   }
   const effort = route.reasoningEffort ? ` · ${route.reasoningEffort}` : '';
   await reply(
     ctx,
-    `✅ 本对话模型已切换为 \`${route.model}\`(${route.modelProvider}${effort}),下一条消息生效。\n要恢复账号默认发 \`/model default\`。`,
+    `✅ 本对话模型已切换为 \`${route.model}\`(${route.modelProvider}${effort}),下一条消息生效。${speedNote}\n要恢复账号默认发 \`/model default\`。`,
   );
+}
+
+async function handleSpeed(mode: CodexSpeed, args: string, ctx: CommandContext): Promise<void> {
+  const label = speedLabel(mode);
+  if (args) {
+    await reply(ctx, `用法：发送 \`/${label}\` 开启或关闭，不带参数。`);
+    return;
+  }
+  const profile = ctx.controls.profileConfig;
+  if (profile.agentKind !== 'codex' || !ctx.agent.listModels) {
+    await reply(ctx, '此加速命令仅适用于 Codex。');
+    return;
+  }
+  const chatId = ctx.msg.chatId;
+  const cwd = effectiveWorkspaceCwd(ctx) ?? process.cwd();
+  let route: ModelRoute = {};
+  let allowedTier: CodexServiceTier | undefined;
+  if (serviceTierMode(chatServiceTier(profile.preferences, chatId)) !== mode) {
+    if (profile.codex?.ignoreUserConfig) {
+      await reply(ctx, `❌ 当前 Codex 启动方式无法核验 ${label} 的可用性，原速度不变。`);
+      return;
+    }
+    let catalog: AgentModelCatalog;
+    try {
+      route = resolveRunModel('codex', profile.preferences, chatId);
+      catalog = await ctx.agent.listModels(cwd, route);
+    } catch {
+      await reply(ctx, `❌ 暂时无法读取 Codex 速度能力，未开启 ${label}，原速度不变。`);
+      return;
+    }
+    const model = catalog.models.find((entry) => entry.model === (route.model ?? catalog.defaultModel)
+      && (!route.modelProvider || entry.modelProvider === route.modelProvider));
+    if (catalog.enabledSpeeds?.includes(mode)) {
+      allowedTier = model?.serviceTiers?.find((tier): tier is CodexServiceTier =>
+        serviceTierMode(tier) === mode);
+    }
+    if (!allowedTier) {
+      await reply(ctx, `❌ 当前 Codex 模型、路由或账号设置不支持 ${label}，原速度不变。`);
+      return;
+    }
+  }
+
+  let nextTier: CodexServiceTier | undefined;
+  const saved = await configOps.updateChatRoutingPreferences(ctx.controls, (current) => {
+    if (current.agentKind !== 'codex' || !canRunAdminCommand(current, ctx.controls, ctx.msg.senderId).ok) return;
+    if (serviceTierMode(chatServiceTier(current.preferences, chatId)) === mode) nextTier = 'default';
+    else if (allowedTier && (ctx.workspaces.cwdFor(ctx.scope) ?? current.workspaces.default ?? process.cwd()) === cwd
+      && JSON.stringify(current.codex) === JSON.stringify(profile.codex)
+      && JSON.stringify(resolveRunModel('codex', current.preferences, chatId)) === JSON.stringify(route)) {
+      nextTier = allowedTier;
+    }
+    if (!nextTier) return;
+    return { chatServiceTiers: { ...current.preferences.chatServiceTiers, [chatId]: nextTier } };
+  }).catch(() => false);
+  if (!saved) {
+    await reply(ctx, '❌ 本次未更新速度设置，请稍后重试。');
+    return;
+  }
+  log.info('command', 'speed-changed', { chatId, serviceTier: nextTier });
+  await reply(ctx, nextTier === 'default'
+    ? `✅ 本对话 ${label} 已关闭，恢复标准速度。下一条新消息生效。`
+    : `✅ 本对话 ${label} 已开启。下一条新消息生效；再发送 \`/${label}\` 可关闭。`);
 }
 
 function parseTimeoutTarget(input: string, currentScope: string): {

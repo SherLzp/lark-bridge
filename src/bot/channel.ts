@@ -31,7 +31,7 @@ import {
   type RunState,
 } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
-import { tryHandleCommand, type Controls } from '../commands';
+import { SPEED_COMMAND_PREFIX, tryHandleCommand, type Controls } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -815,8 +815,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     controls,
   });
   if (handled) {
-    const dropped = pending.cancel(scope);
-    log.info('intake', 'command', { scope, droppedPending: dropped.length });
+    const droppedPending = SPEED_COMMAND_PREFIX.test(emsg.content.trim()) ? 0 : pending.cancel(scope).length;
+    log.info('intake', 'command', { scope, droppedPending });
     return;
   }
 

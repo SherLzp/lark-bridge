@@ -109,6 +109,7 @@ describe('IM run flow', () => {
       const h = await createHarness({ agentKind: 'codex' });
       h.workspaces.setCwd(chatId, h.tmp.workspace);
       h.profileConfig.preferences.chatModelOverrides = overrides;
+      h.profileConfig.preferences.chatServiceTiers = { 'chat-ds': 'default', 'chat-fast': 'priority' };
       const result = await startRunFlow({
         scopeId: chatId,
         scope: { source: 'im', chatId, actorId: 'ou_user' },
@@ -130,6 +131,7 @@ describe('IM run flow', () => {
     expect(bound).toMatchObject({
       model: 'deepseek-flash', modelProvider: 'deepseek_native', reasoningEffort: 'max',
       modelCatalog: '/home/sher/.codex/models.json',
+      serviceTier: 'default',
     });
     const unbound = await run('chat-other');
     if (!unbound) throw new Error('expected the unbound chat to start a run');
@@ -137,6 +139,8 @@ describe('IM run flow', () => {
       undefined, undefined, undefined,
     ]);
     expect(unbound.modelCatalog).toBeUndefined();
+    expect(unbound.serviceTier).toBeUndefined();
+    expect((await run('chat-fast'))?.serviceTier).toBe('priority');
   });
 
 });

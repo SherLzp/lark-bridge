@@ -1,4 +1,4 @@
-import type { AppPreferences } from '../config/schema';
+import type { AppPreferences, CodexServiceTier } from '../config/schema';
 import type { AgentKind } from '../config/profile-schema';
 
 /**
@@ -134,9 +134,34 @@ export interface AgentModelChoice extends ModelRoute {
   modelProvider: string;
   efforts: string[];
   defaultEffort: string;
+  serviceTiers?: string[];
 }
 
 export interface AgentModelCatalog {
   models: AgentModelChoice[];
   providers: string[];
+  defaultModel?: string;
+  enabledSpeeds?: CodexSpeed[];
+}
+
+export type CodexSpeed = 'fast' | 'ultrafast';
+
+export function serviceTierMode(tier: unknown): CodexSpeed | 'default' | undefined {
+  if (tier === 'priority' || tier === 'fast') return 'fast';
+  if (tier === 'ultrafast' || tier === 'default') return tier;
+  return undefined;
+}
+
+export function chatServiceTier(preferences: AppPreferences, chatId?: string): CodexServiceTier | undefined {
+  const tier = chatId ? preferences.chatServiceTiers?.[chatId] : undefined;
+  return serviceTierMode(tier) ? tier : undefined;
+}
+
+export function speedLabel(tier?: CodexServiceTier): string {
+  switch (serviceTierMode(tier)) {
+    case 'ultrafast': return 'Ultra Fast';
+    case 'fast': return 'Fast';
+    case 'default': return '标准速度';
+    default: return '跟随 Codex 默认';
+  }
 }

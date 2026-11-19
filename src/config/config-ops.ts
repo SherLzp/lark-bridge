@@ -153,6 +153,34 @@ export async function saveAccountConfig(
   state.cfg = runtimeProfileConfig(root, state.profile);
 }
 
+type ChatRoutingPreferences = Pick<AppPreferences, 'chatModelOverrides' | 'chatServiceTiers'>;
+
+/** Merge only the changed chat settings under the existing profile lock. */
+export async function updateChatRoutingPreferences(
+  state: MutableProfileState,
+  mutate: (profile: ProfileConfig) => ChatRoutingPreferences | undefined,
+): Promise<boolean> {
+  return withConfigFileLock(state.configPath, async () => {
+    const root = await loadRootConfig(state.configPath);
+    const profile = root ? root.profiles[state.profile] : state.profileConfig;
+    if (!profile) throw new Error(`profile not found: ${state.profile}`);
+    const patch = mutate(profile);
+    if (!patch) return false;
+    const next = { ...profile, preferences: { ...profile.preferences, ...patch } };
+    if (root) {
+      root.profiles[state.profile] = next;
+      await saveRootConfig(root, state.configPath);
+      state.cfg = runtimeProfileConfig(root, state.profile);
+    } else {
+      const cfg = { ...state.cfg, preferences: { ...state.cfg.preferences, ...patch } };
+      await saveConfig(cfg, state.configPath);
+      state.cfg = cfg;
+    }
+    state.profileConfig = next;
+    return true;
+  });
+}
+
 /**
  * Persist preferences + deployment mode + lark-cli identity + require-mention
  * under the config file lock, refreshing in-memory state. Stores the user's
@@ -176,10 +204,12 @@ export async function savePreferencesConfig(
       reason: larkCliIdentity === 'user-default' ? 'manual-user-default' : 'manual-bot-only',
     },
   };
+  // Forms may carry an old snapshot; only chat commands own these fields.
+  const { chatModelOverrides: _routes, chatServiceTiers: _tiers, ...formPreferences } = preferences;
   await withConfigFileLock(state.configPath, async () => {
     const root = await loadRootConfig(state.configPath);
     if (!root) {
-      state.cfg.preferences = preferences;
+      state.cfg.preferences = { ...state.cfg.preferences, ...formPreferences };
       state.profileConfig.larkCli = larkCli;
       state.profileConfig.mode = mode;
       if (meeting) state.profileConfig.meeting = meeting;
@@ -189,7 +219,7 @@ export async function savePreferencesConfig(
 
     const profile = root.profiles[state.profile];
     if (!profile) throw new Error(`profile not found: ${state.profile}`);
-    const { requireMentionInGroup: _requireMention, access: _access, ...profilePreferences } = preferences;
+    const { requireMentionInGroup: _requireMention, access: _access, ...profilePreferences } = formPreferences;
     root.profiles[state.profile] = {
       ...profile,
       mode,

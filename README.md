@@ -149,9 +149,10 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/resume` | Resume compatible history for the same agent, working directory, and permission mode |
 | `/status` | Show profile, agent, working directory, session, lark-cli identity, and run state |
 | `/config` | Adjust presentation preferences, access settings, and lark-cli identity policy |
-| `/model` | List the current model, available Codex models and their reasoning efforts |
+| `/model` | Show this chat's model and speed, plus available Codex models and reasoning efforts |
 | `/model <model> [effort]` | Switch this chat; effective on the next message without restarting |
 | `/model default` | Clear this chat override and follow account defaults |
+| `/Fast`, `/Ultra Fast` | Toggle this chat's Codex speed; repeat the same command to restore Standard |
 | `/invite user @name` | Allow a user to use the bot in DMs |
 | `/invite admin @name` | Add an access-control admin |
 | `/invite group` | Allow the current group to use the bot |
@@ -264,6 +265,8 @@ To let other people or groups in, add them to one of three lists:
 
 
 `/model` is admin-only and reads Codex's native `model/list` in the current workspace, including each visible model's supported/default reasoning efforts. Example: `/model gpt-6-astra xhigh`. Omitting effort selects the model's catalog default. Existing `gpt6` / `ds` aliases (`ds` defaults to `max`) and `/model <slug> <provider> [effort]` remain supported. External-provider aliases also appear when their provider is configured and local `models.json` metadata is available. Invalid selections or discovery failures leave settings unchanged. Discovery starts no inference; switching preserves history and does not interrupt active tasks.
+
+`/Fast` and `/Ultra Fast` (also `/ultrafast`) are case-insensitive, admin-only Codex speed toggles, saved per chat. They are mutually exclusive. Repeating the active command explicitly selects Standard. The next fresh run uses the selection without changing the model, effort, or any active turn. Enabling requires the current Codex route to advertise that tier and its feature to be enabled; unsupported or unavailable discovery leaves the setting unchanged. Changing the model route resets an active speed override to Standard.
 
 
 ### Two identities that bypass everything

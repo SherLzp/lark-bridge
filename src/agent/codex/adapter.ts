@@ -1,4 +1,5 @@
 import { readCodexModelCatalog } from './model-catalog';
+import type { ModelRoute } from '../models';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { join } from 'node:path';
@@ -89,10 +90,10 @@ export class CodexAdapter implements AgentAdapter {
     }
   }
 
-  listModels(cwd: string) {
+  listModels(cwd: string, speedRoute?: ModelRoute) {
     return readCodexModelCatalog({ binaryPath: this.binary,
       codexHome: this.codexHome, inheritCodexHome: this.inheritCodexHome },
-    cwd, this.profileStateDir);
+    cwd, this.profileStateDir, speedRoute);
   }
 
   run(opts: AgentRunOptions): AgentRun {
@@ -112,6 +113,7 @@ export class CodexAdapter implements AgentAdapter {
       modelProvider: opts.modelProvider,
       reasoningEffort: opts.reasoningEffort,
       modelCatalog: opts.modelCatalog,
+      serviceTier: opts.serviceTier,
     });
     const envOverrides: NodeJS.ProcessEnv = buildLarkChannelEnv(this.larkChannel);
     if (this.codexHome) {

@@ -12,6 +12,40 @@ afterEach(async () => {
 });
 
 describe('CodexAppServerAdapter', () => {
+  it.each([
+    { method: 'thread/start', serviceTier: 'ultrafast' as const },
+    { method: 'thread/resume', serviceTier: 'default' as const, threadId: 'thread-1' },
+    { method: 'thread/fork', serviceTier: 'priority' as const, threadId: 'thread-1', forkSession: true },
+  ])('passes $serviceTier to $method before starting work', async ({ method, ...options }) => {
+    const fake = await createFakeAppServer();
+    cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({ binary: fake.path, profileStateDir: fake.dir })
+      .run({ runId: 'speed', prompt: 'work', cwd: fake.dir, ...options });
+    try {
+      const iterator = run.events[Symbol.asyncIterator]();
+      await iterator.next();
+      if (!options.forkSession) expect(await run.steer?.('finish')).toBe(true);
+      expect((await collect(iterator)).at(-1)).toMatchObject({ type: 'done' });
+      expect(await run.waitForExit(1000)).toBe(true);
+      const { requests } = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+      expect(requests.find((r: {method: string}) => r.method === method)?.params.serviceTier).toBe(options.serviceTier);
+    } finally { await run.stop(); }
+  });
+
+  it('does not start inference if native Codex silently rejects the requested tier', async () => {
+    const fake = await createFakeAppServer(false, 'complete', false, 'denySpeed');
+    cleanups.push(fake.dir);
+    const run = new CodexAppServerAdapter({ binary: fake.path, profileStateDir: fake.dir })
+      .run({ runId: 'speed-rejected', prompt: 'work', cwd: fake.dir, serviceTier: 'ultrafast' });
+    try {
+      expect((await run.events[Symbol.asyncIterator]().next()).value)
+        .toMatchObject({ type: 'error', message: expect.stringContaining('Ultra Fast') });
+      expect(await run.waitForExit(1000)).toBe(true);
+      const { requests } = JSON.parse(await readFile(fake.recordPath, 'utf8'));
+      expect(requests.some((r: {method: string}) => r.method === 'turn/start')).toBe(false);
+    } finally { await run.stop(); }
+  });
+
   it('rejects a fork without a source before spawning', () => {
     expect(() => new CodexAppServerAdapter({ binary: '/nonexistent', profileStateDir: '/tmp' }).run({
       runId: 'invalid-fork', prompt: 'objective', cwd: '/repo', forkSession: true,
@@ -309,10 +343,10 @@ rl.on('line', (line) => {
       : [{id:'recent-turn',status:'completed',error:null,items:[]}];
     send({id:message.id,result:{data,nextCursor:!older || ${history === 'cycle'} ? 'older' : null}});
   } else if (message.method === 'thread/start' || message.method === 'thread/resume') {
-    send({ id: message.id, result: { thread: { id: 'thread-1' }, model: message.params.model, modelProvider: message.params.modelProvider, reasoningEffort: message.params.config?.model_reasoning_effort } });
+    send({ id: message.id, result: { thread: { id: 'thread-1' }, model: message.params.model, modelProvider: message.params.modelProvider, reasoningEffort: message.params.config?.model_reasoning_effort, serviceTier: ${history === 'denySpeed'} ? null : message.params.serviceTier } });
   } else if (message.method === 'thread/fork') {
     if (${history === 'forkError'}) return send({id:message.id,error:{code:-32000,message:'fork unavailable'}});
-    send({id:message.id,result:{thread:{id:${JSON.stringify(history === 'sameForkId' ? 'thread-1' : 'thread-fork')}}}});
+    send({id:message.id,result:{thread:{id:${JSON.stringify(history === 'sameForkId' ? 'thread-1' : 'thread-fork')}},serviceTier:message.params.serviceTier}});
   } else if (message.method === 'turn/start') {
     send({ id: message.id, result: { turn: { id: 'turn-1' } } });
     if (message.params.threadId === 'thread-fork') send({method:'turn/completed',params:{threadId:'thread-fork',turn:{id:'turn-1',status:'completed'}}});

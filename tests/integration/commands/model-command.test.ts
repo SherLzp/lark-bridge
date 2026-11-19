@@ -12,6 +12,7 @@ import {
   type Controls,
 } from '../../../src/commands/index';
 import { resolveAppPaths } from '../../../src/config/app-paths';
+import { savePreferencesConfig } from '../../../src/config/config-ops';
 import { createDefaultProfileConfig, type RootConfig } from '../../../src/config/profile-schema';
 import { runtimeProfileConfig } from '../../../src/config/profile-store';
 import { SessionStore } from '../../../src/session/store';
@@ -174,6 +175,99 @@ describe('/model command', () => {
   });
 });
 
+describe('chat speed commands', () => {
+  it('toggles the requested speed without changing the model or other chats', async () => {
+    const h = await createHarness({ chatServiceTiers: { oc_other: 'ultrafast' } });
+    const original = await readRoot(h.rootDir);
+    for (const [command, tier, reply] of [
+      ['/Fast', 'priority', 'Fast 已开启'],
+      ['/fAsT', 'default', 'Fast 已关闭'],
+      ['/Ultra    Fast', 'ultrafast', 'Ultra Fast 已开启'],
+      ['/FAST', 'priority', 'Fast 已开启'],
+      ['/Ultrafast', 'ultrafast', 'Ultra Fast 已开启'],
+      ['/ultra fast', 'default', 'Ultra Fast 已关闭'],
+    ] as const) {
+      expect(await h.command(command)).toBe(true);
+      expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining(reply) });
+      expect(h.controls.profileConfig.preferences.chatServiceTiers).toEqual({ oc_other: 'ultrafast', [CHAT_ID]: tier });
+      const stored = await readRoot(h.rootDir);
+      expect(stored.profiles.codex?.preferences.chatServiceTiers?.[CHAT_ID]).toBe(tier);
+      expect(stored.profiles.codex?.larkCli).toEqual(original.profiles.codex?.larkCli);
+      expect(stored.profiles.codex?.preferences.chatModelOverrides).toBeUndefined();
+    }
+    expect(h.controls.restart).not.toHaveBeenCalled();
+  });
+
+  it('does not replace working Fast with an unsupported Ultra Fast', async () => {
+    const h = await createHarness({
+      chatModelOverrides: { [CHAT_ID]: { model: 'gpt-future', modelProvider: 'hybrid' } },
+      chatServiceTiers: { [CHAT_ID]: 'priority' },
+    });
+    const before = await readRoot(h.rootDir);
+    expect(await h.command('/Ultra Fast')).toBe(true);
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('不支持 Ultra Fast') });
+    expect(await readRoot(h.rootDir)).toEqual(before);
+  });
+
+  it('honors disabled features but can always turn off an active override', async () => {
+    const h = await createHarness({ chatServiceTiers: { [CHAT_ID]: 'priority' } });
+    await writeFile(join(h.rootDir, 'disable-ultrafast'), '');
+    const before = await readRoot(h.rootDir);
+    await h.command('/Ultra Fast');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('不支持 Ultra Fast') });
+    expect(await readRoot(h.rootDir)).toEqual(before);
+    h.controls.profileConfig.codex!.binaryPath = '/missing-codex-binary';
+    await h.command('/Fast');
+    expect(h.controls.profileConfig.preferences.chatServiceTiers?.[CHAT_ID]).toBe('default');
+  });
+
+  it('resets to Standard on a model route change and reports the speed in /model', async () => {
+    const h = await createHarness();
+    await h.command('/Ultra Fast');
+    await h.command('/model');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('速度：Ultra Fast') });
+    await h.command('/model ds high');
+    expect(h.controls.profileConfig.preferences.chatServiceTiers?.[CHAT_ID]).toBe('default');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('已恢复标准速度') });
+    await h.command('/Fast');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('不支持 Fast') });
+    expect(h.controls.profileConfig.preferences.chatServiceTiers?.[CHAT_ID]).toBe('default');
+  });
+
+  it('denies non-admins and does not forward malformed speed commands to the agent', async () => {
+    const h = await createHarness();
+    const before = await readRoot(h.rootDir);
+    h.controls.botOwnerId = 'another-owner';
+    h.controls.profileConfig.access.admins = [];
+    expect(await h.command('/ULTRA FAST')).toBe(true);
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('仅管理员') });
+    h.controls.botOwnerId = 'ou-admin';
+    expect(await h.command('/Fast now')).toBe(true);
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('用法') });
+    h.controls.profileConfig.agentKind = 'claude';
+    expect(await h.command('/Fast')).toBe(true);
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('仅适用于 Codex') });
+    expect(await readRoot(h.rootDir)).toEqual(before);
+  });
+
+  it('two overlapping identical toggles cancel rather than lose an update', async () => {
+    const h = await createHarness();
+    await Promise.all([h.command('/Fast'), h.command('/Fast')]);
+    expect((await readRoot(h.rootDir)).profiles.codex?.preferences.chatServiceTiers?.[CHAT_ID]).toBe('default');
+  });
+
+  it('a stale /config form write cannot restore an old acceleration setting', async () => {
+    const h = await createHarness({ chatServiceTiers: { [CHAT_ID]: 'ultrafast' } });
+    const stale = h.controls.profileConfig;
+    await h.command('/Ultra Fast');
+    await savePreferencesConfig(h.controls, { ...stale.preferences, showToolCalls: false },
+      stale.access.requireMentionInGroup, stale.larkCli.identityPreset, stale.mode);
+    expect((await readRoot(h.rootDir)).profiles.codex?.preferences).toMatchObject({
+      chatServiceTiers: { [CHAT_ID]: 'default' }, showToolCalls: false,
+    });
+  });
+});
+
 async function createHarness(
   preferences: RootConfig['profiles'][string]['preferences'] = {},
 ): Promise<{
@@ -195,17 +289,34 @@ async function createHarness(
   const binary = join(rootDir, 'fake-codex.cjs');
   await writeFile(binary, `#!/usr/bin/env node
 const { createInterface } = require('node:readline');
+const { existsSync } = require('node:fs');
+const argv = process.argv.slice(2);
+const override = key => {
+  const entry = argv.find(arg => arg.startsWith(key + '='));
+  return entry ? JSON.parse(entry.slice(key.length + 1)) : undefined;
+};
 const models = ['gpt-6-astra', 'gpt-future', 'hidden-model'].map(model => ({
   model, displayName: model, hidden: model === 'hidden-model',
   supportedReasoningEfforts: ['low', 'high', 'xhigh'].map(reasoningEffort => ({ reasoningEffort })),
   defaultReasoningEffort: 'high',
+  serviceTiers: [{ id: 'priority' }, ...(model === 'gpt-6-astra' ? [{ id: 'ultrafast' }] : [])],
 }));
 createInterface({ input: process.stdin }).on('line', line => {
   const r = JSON.parse(line);
   if (!('id' in r)) return;
   const result = r.method === 'config/read'
-    ? { config: { model_provider: 'hybrid', model_providers: { hybrid: {}, deepseek_native: {} } } }
-    : r.method === 'model/list' ? { data: models, nextCursor: null } : {};
+    ? { config: { model: override('model') ?? 'gpt-6-astra',
+      model_provider: override('model_provider') ?? 'hybrid', model_providers: { hybrid: {}, deepseek_native: {} } } }
+    : r.method === 'experimentalFeature/list' ? { data: [
+      { name: 'fast_mode', enabled: true },
+      { name: 'ultrafast_mode', enabled: !existsSync(${JSON.stringify(join(rootDir, 'disable-ultrafast'))}) },
+    ], nextCursor: null }
+    : r.method === 'model/list' ? {
+      data: override('model_provider') === 'deepseek_native'
+        ? [{ ...models[0], model: 'deepseek-flash', serviceTiers: [] }]
+        : models,
+      nextCursor: null,
+    } : {};
   console.log(JSON.stringify({ id: r.id, result }));
 });
 `);

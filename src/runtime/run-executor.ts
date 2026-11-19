@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, AgentEvent, AgentRun } from '../agent/types';
+import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../agent/types';
 import { ActiveRuns, type RunHandle } from '../bot/active-runs';
 import { ProcessPool } from '../bot/process-pool';
 import type { RunPolicyAllow } from '../policy/run-policy';
@@ -25,6 +25,7 @@ export interface SubmitRunInput {
   modelProvider?: string;
   reasoningEffort?: string;
   modelCatalog?: string;
+  serviceTier?: AgentRunOptions['serviceTier'];
   images?: readonly string[];
   stopGraceMs?: number;
   nowait?: boolean;
@@ -108,6 +109,7 @@ export class RunExecutor {
       modelProvider: input.modelProvider,
       reasoningEffort: input.reasoningEffort,
       modelCatalog: input.modelCatalog,
+      ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
       images: input.images,
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,

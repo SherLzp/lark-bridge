@@ -1,4 +1,5 @@
 import type { SandboxMode } from '../../config/profile-schema';
+import type { CodexServiceTier } from '../../config/schema';
 
 export interface BuildCodexArgsInput {
   cwd: string;
@@ -13,6 +14,7 @@ export interface BuildCodexArgsInput {
   modelProvider?: string;
   reasoningEffort?: string;
   modelCatalog?: string;
+  serviceTier?: CodexServiceTier;
 }
 
 export function buildCodexArgs(input: BuildCodexArgsInput): string[] {
@@ -32,6 +34,7 @@ export function buildCodexArgs(input: BuildCodexArgsInput): string[] {
     ...(input.modelProvider ? ['-c', `model_provider=${JSON.stringify(input.modelProvider)}`] : []),
     ...(input.reasoningEffort ? ['-c', `model_reasoning_effort=${JSON.stringify(input.reasoningEffort)}`] : []),
     ...(input.modelCatalog ? ['-c', `model_catalog_json=${JSON.stringify(input.modelCatalog)}`] : []),
+    ...(input.serviceTier ? ['-c', `service_tier=${JSON.stringify(input.serviceTier)}`] : []),
     '-c',
     'approval_policy="never"',
     '-c',

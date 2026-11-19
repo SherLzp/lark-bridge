@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { buildCodexArgs } from '../../../src/agent/codex/argv.js';
 
+it.each(['priority', 'ultrafast', 'default'] as const)('passes explicit service tier %s to codex exec resume', (serviceTier) => {
+  expect(buildCodexArgs({ cwd: '/repo', sandbox: 'read-only', threadId: 'thread', serviceTier }))
+    .toContain(`service_tier="${serviceTier}"`);
+});
+
 describe('Codex argv contract', () => {
   it('rejects a fork without a source rather than silently starting empty', () => {
     expect(() => buildCodexArgs({ cwd: '/repo', sandbox: 'read-only', forkSession: true }))

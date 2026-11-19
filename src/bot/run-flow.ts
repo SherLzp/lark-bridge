@@ -1,5 +1,5 @@
 import type { AgentCapability } from '../agent/capability';
-import { resolveRunModel } from '../agent/models';
+import { chatServiceTier, resolveRunModel } from '../agent/models';
 import type { AgentEvent } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
@@ -147,6 +147,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     }
   }
 
+  const { agentKind, preferences } = input.profileConfig;
+  const chatId = 'chatId' in input.scope ? input.scope.chatId : undefined;
   let execution: RunExecution;
   try {
     execution = await input.executor.submit({
@@ -155,8 +157,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       sessionId,
       threadId,
       forkSession,
-      ...resolveRunModel(input.profileConfig.agentKind, input.profileConfig.preferences,
-        'chatId' in input.scope ? input.scope.chatId : undefined),
+      ...resolveRunModel(agentKind, preferences, chatId),
+      serviceTier: agentKind === 'codex' ? chatServiceTier(preferences, chatId) : undefined,
       images:
         input.capability.agentId === 'codex'
           ? policy.attachments

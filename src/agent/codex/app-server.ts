@@ -1,4 +1,5 @@
 import { readCodexModelCatalog } from './model-catalog';
+import { serviceTierMode, speedLabel, type ModelRoute } from '../models';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
@@ -77,10 +78,10 @@ export class CodexAppServerAdapter implements AgentAdapter {
     }
   }
 
-  listModels(cwd: string) {
+  listModels(cwd: string, speedRoute?: ModelRoute) {
     return readCodexModelCatalog({ binaryPath: this.options.binary,
       codexHome: this.options.codexHome, inheritCodexHome: this.options.inheritCodexHome },
-    cwd, this.options.profileStateDir);
+    cwd, this.options.profileStateDir, speedRoute);
   }
 
   run(options: AgentRunOptions): AgentRun {
@@ -287,8 +288,15 @@ class CodexAppServerRun implements AgentRun {
       || (this.options.reasoningEffort && selected?.reasoningEffort !== this.options.reasoningEffort))) {
       throw new Error('Codex selected a different provider/model/effort; refusing fallback');
     }
+    const tier = this.options.serviceTier;
+    if (tier && serviceTierMode(tier) !== serviceTierMode(selected?.serviceTier)) {
+      const label = speedLabel(tier);
+      throw new Error(`Codex 未接受 ${label}，本次未启动推理。`
+        + (tier === 'default' ? '请检查 Codex 版本。' : `可发送 /${label} 关闭加速后重试。`));
+    }
     log.info('app-server', 'model-selected', {
       model: selected?.model, modelProvider: selected?.modelProvider, reasoningEffort: selected?.reasoningEffort,
+      serviceTier: selected?.serviceTier,
     });
     this.threadId = requiredString(recordValue(thread)?.thread, 'thread.id', 'id');
     if (this.options.forkSession && this.threadId === this.options.threadId) {
@@ -328,6 +336,7 @@ class CodexAppServerRun implements AgentRun {
   private threadParams(threadId?: string): Record<string, unknown> {
     return {
       ...(this.options.modelProvider ? { modelProvider: this.options.modelProvider } : {}),
+      ...(this.options.serviceTier ? { serviceTier: this.options.serviceTier } : {}),
       ...(this.options.reasoningEffort ? { config: { model_reasoning_effort: this.options.reasoningEffort } } : {}),
       ...(threadId ? { threadId, excludeTurns: true } : {}),
       cwd: this.options.cwd,

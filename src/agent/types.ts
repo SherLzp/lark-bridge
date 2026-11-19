@@ -1,4 +1,5 @@
-import type { AgentModelCatalog } from './models';
+import type { AgentModelCatalog, ModelRoute } from './models';
+import type { CodexServiceTier } from '../config/schema';
 import type { AgentAvailability } from './preflight';
 import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissions';
 
@@ -41,6 +42,7 @@ export interface AgentRunOptions {
   modelProvider?: string;
   reasoningEffort?: string;
   modelCatalog?: string;
+  serviceTier?: CodexServiceTier;
   images?: readonly string[];
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
@@ -91,7 +93,7 @@ export interface AgentAdapter {
   checkAvailability?(): Promise<AgentAvailability>;
   prepareRun?(opts: AgentRunOptions): Promise<void>;
   /** Discover native model/effort choices without starting an inference. */
-  listModels?(cwd: string): Promise<AgentModelCatalog>;
+  listModels?(cwd: string, speedRoute?: ModelRoute): Promise<AgentModelCatalog>;
   run(opts: AgentRunOptions): AgentRun;
   /**
    * Late-bound identity injection: the adapter is constructed before the
