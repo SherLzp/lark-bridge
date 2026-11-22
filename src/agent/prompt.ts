@@ -60,7 +60,9 @@ export interface BridgePromptComment {
   quote?: string;
 }
 
-export interface BridgePromptAttachment {
+export type BridgePromptAttachment = BridgePromptLocalAttachment | BridgePromptStoredAttachment;
+
+interface BridgePromptLocalAttachment {
   path: string;
   kind: string;
   hash?: string;
@@ -70,6 +72,16 @@ export interface BridgePromptAttachment {
   requiredness?: 'required' | 'optional';
   decision?: 'accepted' | 'rejected' | 'skipped';
   rejectionReason?: string;
+}
+
+export interface BridgePromptStoredAttachment {
+  kind: 'file' | 'audio' | 'video';
+  storage: 'lark-message';
+  sourceMessageId: string;
+  sourceFileKey: string;
+  originalName?: string;
+  requiredness: 'optional';
+  decision: 'deferred';
 }
 
 export interface BuildAgentPromptInput {

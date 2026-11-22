@@ -17,7 +17,7 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 - **Session continuity**: each chat, topic, or document comment thread keeps its own session.
 - **Follow-ups and batching**: messages sent in quick succession are handled together. A new instruction, including reply quotes and files/images with text, is steered into the active Codex app-server turn after the same quote loading and attachment validation used for an initial run. Attachment-only messages remain held until an instruction arrives. If steer is unavailable, the follow-up queues for the next turn on the same thread without stopping the current work. Claude keeps the existing next-turn queue. Commands such as `/new`, `/cd`, `/ws use`, and `/stop` still interrupt directly.
 - **Multiple workspaces**: use `/cd` to switch the current project, and `/ws` to save and reuse common project directories.
-- **Images and files**: attachment-only messages stay silent and wait for the next instruction; the bridge then downloads the batch locally for the agent.
+- **Images and files**: attachment-only messages stay silent and wait for the next instruction. Inline images retain local validation. Other IM files, audio and video stay in Lark as permission-checked message resource references and are only downloaded by the bound agent if it needs the bytes. This does not publish or copy files to another cloud. Required Task uploads still use the existing attachment policy.
 - **Interactive cards**: `/help`, `/ws list`, and `/status` return cards with clickable buttons.
 
 ## Prerequisites

@@ -134,7 +134,7 @@ describe('markdown stream startup failures', () => {
     expect(h.agent.runOptions).toHaveLength(1);
   });
 
-  it.each(['image', 'file'] as const)('steers %s plus text with validated media', async (kind) => {
+  it('steers an image plus text with validated media', async () => {
     const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
     const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
       events: [{ type: 'system', threadId: 'thread-1' }], steer });
@@ -142,15 +142,96 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_first', 'first'));
     await waitFor(() => h.agent.runOptions.length === 1);
     await h.channel.handlers.message?.({ ...message('om_media', 'inspect this'),
-      resources: [{ type: kind, fileKey: 'resource-1' }] });
+      resources: [{ type: 'image', fileKey: 'resource-1' }] });
     expect(steer).toHaveBeenCalledTimes(1);
     const [prompt, images] = steer.mock.calls[0]!;
     const payload = JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
-    expect(payload.attachments[0]).toMatchObject({ decision: 'accepted', kind, sourceMessageId: 'om_media' });
+    expect(payload.attachments[0]).toMatchObject({ decision: 'accepted', kind: 'image', sourceMessageId: 'om_media' });
     expect(await readFile(payload.attachments[0].path, 'utf8')).toBe('fixture resource-1');
-    expect(images).toEqual(kind === 'image' ? [payload.attachments[0].path] : []);
+    expect(images).toEqual([payload.attachments[0].path]);
     expect(h.agent.runs[0]?.stopped).toBe(false);
     expect(h.agent.runOptions).toHaveLength(1);
+  });
+
+  it('starts an IM run with storage references instead of predownloading files, audio or video', async () => {
+    const h = await createHarness();
+    h.channel.downloadResourceToFile.mockRejectedValue(new Error('media transfer is unavailable'));
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.({ ...message('om_media', 'inspect what is needed'),
+      resources: [
+        { type: 'file', fileKey: 'file_v3_document', fileName: 'a.pdf' },
+        { type: 'audio', fileKey: 'file_v3_audio' },
+        { type: 'video', fileKey: 'file_v3_video', fileName: 'video.mp4' },
+      ] });
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(h.channel.downloadResourceToFile).not.toHaveBeenCalled();
+    const prompt = h.agent.runOptions[0]!.prompt;
+    const payload = JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(payload.attachments).toEqual([
+      { kind: 'file', decision: 'deferred', requiredness: 'optional', storage: 'lark-message',
+        sourceMessageId: 'om_media', sourceFileKey: 'file_v3_document', originalName: 'a.pdf' },
+      { kind: 'audio', decision: 'deferred', requiredness: 'optional', storage: 'lark-message',
+        sourceMessageId: 'om_media', sourceFileKey: 'file_v3_audio' },
+      { kind: 'video', decision: 'deferred', requiredness: 'optional', storage: 'lark-message',
+        sourceMessageId: 'om_media', sourceFileKey: 'file_v3_video', originalName: 'video.mp4' },
+    ]);
+    expect(prompt).toContain('lark-cli im +messages-resources-download');
+  });
+
+  it('steers the original storage reference for a held attachment without starting a transfer', async () => {
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[]) => true);
+    const h = await createHarness({ holdOpen: true, followUpMode: 'queue',
+      events: [{ type: 'system', threadId: 'thread-1' }], steer });
+    h.channel.downloadResourceToFile.mockRejectedValue(new Error('media transfer is unavailable'));
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_first', 'first'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    await h.channel.handlers.message?.({ ...message('om_file', ''), resources: [
+      { type: 'file', fileKey: 'file_v3_held', fileName: 'original.mp4' },
+    ] });
+    expect(steer).not.toHaveBeenCalled();
+    await h.channel.handlers.message?.(message('om_instruction', 'use the file'));
+
+    expect(h.channel.downloadResourceToFile).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledTimes(1);
+    const [prompt, images] = steer.mock.calls[0]!;
+    const payload = JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(payload.attachments).toEqual([expect.objectContaining({
+      decision: 'deferred', sourceMessageId: 'om_file', sourceFileKey: 'file_v3_held',
+    })]);
+    expect(images).toEqual([]);
+    expect(h.agent.runs[0]?.stopped).toBe(false);
+    expect(h.agent.runOptions).toHaveLength(1);
+  });
+
+  it('keeps the combined image and reference count bounded and omits invalid resource keys', async () => {
+    const h = await createHarness();
+    h.profileConfig.attachments.maxCount = 2;
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({ ...message('om_media', 'use the attachments'), resources: [
+      { type: 'image', fileKey: 'resource-1' },
+      { type: 'file', fileKey: 'not-a-lark-file-key' },
+      { type: 'file', fileKey: ['file_v3_array'] as unknown as string },
+      { type: 'file', fileKey: 'file_v3_first' },
+      { type: 'file', fileKey: 'file_v3_omitted' },
+    ] });
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(h.channel.downloadResourceToFile).toHaveBeenCalledTimes(1);
+    const { prompt, images } = h.agent.runOptions[0]!;
+    expect(images).toHaveLength(1);
+    const payload = JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(payload.attachments).toEqual([
+      expect.objectContaining({ kind: 'image', decision: 'accepted' }),
+      expect.objectContaining({ kind: 'file', decision: 'deferred', sourceFileKey: 'file_v3_first' }),
+    ]);
+    expect(prompt).toContain('有 3 个飞书附件引用未传入');
+    expect(prompt).not.toContain('not-a-lark-file-key');
+    expect(prompt).not.toContain('file_v3_array');
+    expect(prompt).not.toContain('file_v3_omitted');
   });
 
   it('includes held attachments in the next steered instruction', async () => {
