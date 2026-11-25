@@ -152,6 +152,7 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/model` | Show this chat's model and speed, plus available Codex models and reasoning efforts |
 | `/model <model> [effort]` | Switch this chat; effective on the next message without restarting |
 | `/model default` | Clear this chat override and follow account defaults |
+| `/usage` | Show native Codex (ChatGPT) and Antigravity quotas for the local accounts (admin only) |
 | `/Fast`, `/Ultra Fast` | Toggle this chat's Codex speed; repeat the same command to restore Standard |
 | `/invite user @name` | Allow a user to use the bot in DMs |
 | `/invite admin @name` | Add an access-control admin |

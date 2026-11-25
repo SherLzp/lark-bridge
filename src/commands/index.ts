@@ -20,6 +20,7 @@ import {
   type AgentModelCatalog,
 } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
+import { formatQuotaRows, readAgyQuota, readCodexQuota } from '../agent/usage';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
   accountCurrentCard,
@@ -189,6 +190,7 @@ const handlers: Record<string, Handler> = {
   '/ws': handleWs,
   '/resume': handleResume,
   '/status': handleStatus,
+  '/usage': handleUsage,
   '/help': handleHelp,
   '/account': handleAccount,
   '/config': handleConfig,
@@ -220,6 +222,7 @@ const ADMIN_COMMANDS = new Set([
   '/exit',
   '/reconnect',
   '/doctor',
+  '/usage',
   '/cd',
   '/ws',
   '/invite',
@@ -257,7 +260,11 @@ async function handleTask(args: string, ctx: CommandContext): Promise<void> {
   await reply(ctx, '用法：`/task` · `/task status` · `/task stop <任务 GUID>`');
 }
 
-export const SPEED_COMMAND_PREFIX = /^\/(fast|ultra\s*fast)(?=\s|$)/i;
+const SPEED_COMMAND_PREFIX = /^\/(fast|ultra\s*fast)(?=\s|$)/i;
+
+export function keepsPendingMessages(command: string): boolean {
+  return SPEED_COMMAND_PREFIX.test(command) || /^\/usage(?=\s|$)/.test(command);
+}
 
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   const trimmed = ctx.msg.content.trim();
@@ -999,6 +1006,23 @@ const MODEL_ROUTE_ALIASES: Record<string, ModelRoute> = {
     reasoningEffort: 'max',
   },
 };
+
+async function handleUsage(args: string, ctx: CommandContext): Promise<void> {
+  if (args.trim()) {
+    await reply(ctx, '用法：`/usage`。显示本机 Codex 和 AGY 的剩余额度。');
+    return;
+  }
+  const { codex } = ctx.controls.profileConfig;
+  const paths = resolveAppPaths({ rootDir: dirname(ctx.controls.configPath), profile: ctx.controls.profile });
+  const cwd = effectiveWorkspaceCwd(ctx) ?? process.cwd();
+  const results = await Promise.allSettled([
+    codex ? readCodexQuota(codex, cwd, paths.profileDir) : Promise.resolve([]),
+    readAgyQuota(),
+  ]);
+  const display = (result: typeof results[number]) => result.status === 'fulfilled'
+    ? formatQuotaRows(result.value) : '查询失败，当前额度未知。';
+  await reply(ctx, `**Codex（ChatGPT）**\n${display(results[0]!)}\n\n**AGY（Antigravity）**\n${display(results[1]!)}`);
+}
 
 const MODEL_USAGE = [
   '用法:',

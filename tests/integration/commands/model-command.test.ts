@@ -1,4 +1,5 @@
 import { CodexAppServerAdapter } from '../../../src/agent/codex/app-server';
+import * as usage from '../../../src/agent/usage';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -218,6 +219,43 @@ describe('/model command', () => {
   });
 });
 
+describe('/usage', () => {
+  it('does not query accounts for non-admins', async () => {
+    const readAgy = vi.spyOn(usage, 'readAgyQuota');
+    const readCodex = vi.spyOn(usage, 'readCodexQuota');
+    const h = await createHarness();
+    h.controls.botOwnerId = 'another-owner';
+    h.controls.profileConfig.access.admins = [];
+    expect(await h.command('/usage')).toBe(true);
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('仅管理员') });
+    expect(readAgy).not.toHaveBeenCalled();
+    expect(readCodex).not.toHaveBeenCalled();
+  });
+
+  it('reads actual windows independently without switching the chat model or showing provider credentials', async () => {
+    vi.spyOn(usage, 'readAgyQuota').mockResolvedValue([{ name: 'Gemini 周额度', percent: 47.5 }]);
+    const h = await createHarness();
+    const before = await readRoot(h.rootDir);
+    expect(await h.command('/usage')).toBe(true);
+    const text = (h.channel.sent.at(-1)?.content as { markdown: string }).markdown;
+    expect(text).toContain('Codex 7 天：剩余 82%');
+    expect(text).toContain('Gemini 周额度：剩余 47.5%');
+    expect(text).not.toContain('private-account');
+    expect(await readRoot(h.rootDir)).toEqual(before);
+  });
+
+  it('separates a blocked quota read from the other provider', async () => {
+    vi.spyOn(usage, 'readAgyQuota').mockRejectedValue(new Error('private account diagnostic'));
+    const h = await createHarness();
+    await h.command('/usage');
+    const text = (h.channel.sent.at(-1)?.content as { markdown: string }).markdown;
+    expect(text).toContain('Codex 7 天：剩余 82%');
+    expect(text).toContain('AGY（Antigravity）');
+    expect(text).toContain('查询失败');
+    expect(text).not.toContain('private account diagnostic');
+  });
+});
+
 describe('chat speed commands', () => {
   it('toggles the requested speed without changing the model or other chats', async () => {
     const h = await createHarness({ chatServiceTiers: { oc_other: 'ultrafast' } });
@@ -350,6 +388,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   const result = r.method === 'config/read'
     ? { config: { model: override('model') ?? 'gpt-6-astra',
       model_provider: override('model_provider') ?? 'hybrid', model_providers: { hybrid: {}, deepseek_native: {}, secondary: {} } } }
+    : r.method === 'account/rateLimits/read' ? { accountId: 'private-account',
+      rateLimits: { primary: { usedPercent: 18, windowDurationMins: 10080 } } }
     : r.method === 'experimentalFeature/list' ? { data: [
       { name: 'fast_mode', enabled: true },
       { name: 'ultrafast_mode', enabled: !existsSync(${JSON.stringify(join(rootDir, 'disable-ultrafast'))}) },

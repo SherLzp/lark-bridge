@@ -152,6 +152,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/model` | 查看本对话模型与速度，以及 Codex 可选模型与思考程度 |
 | `/model <模型名> [思考程度]` | 切换本群/私聊模型；下一条消息生效，不重启 |
 | `/model default` | 清除本对话覆盖，跟随账号默认 |
+| `/usage` | 查看本机 Codex（ChatGPT）和 AGY（Antigravity）的剩余额度，仅管理员可用 |
 | `/Fast`、`/Ultra Fast` | 开启对应的 Codex 加速；再次发送同一命令恢复标准速度 |
 | `/invite user @某人` | 允许用户私聊使用 bot |
 | `/invite admin @某人` | 添加访问控制管理员 |

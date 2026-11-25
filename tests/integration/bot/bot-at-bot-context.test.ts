@@ -226,12 +226,12 @@ describe('sender identity in bridge_context', () => {
   });
 });
 
-it('does not discard pending chat work when handling a speed command', async () => {
+it.each(['/Ultra Fast', '/usage'])('does not discard pending chat work when handling %s', async (command) => {
   const h = await createHarness();
   await startTestBridge(h);
 
   await h.channel.handlers.message?.(message({ messageId: 'om_pending', content: '继续处理这个问题' }));
-  await h.channel.handlers.message?.(message({ messageId: 'om_speed', content: '/Ultra Fast' }));
+  await h.channel.handlers.message?.(message({ messageId: 'om_command', content: command }));
 
   await waitFor(() => h.agent.runOptions.length === 1);
   expect(readSection(h.agent.runOptions[0]?.prompt ?? '', 'user_input')).toEqual({ text: '继续处理这个问题' });
