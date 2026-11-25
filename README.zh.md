@@ -188,6 +188,8 @@ Codex 明确标记的 commentary（完整阶段进展、确认问题）会独立
 
 `/model` 仅管理员可用，从当前工作目录下的 Codex `model/list` 读取可选模型与思考程度，不使用写死的 GPT 列表；隐藏模型不展示。示例：`/model gpt-6-astra xhigh`。省略思考程度时使用目录中该模型的默认值；保留 `gpt6`、`ds` 别名（`ds` 默认 `max`）以及 `/model <slug> <provider> [effort]` 旧语法。已有外部 provider 别名在 provider 已配置且本地 `models.json` 有元数据时也会列出。模型名、provider 或思考程度无效，以及目录读取失败时，都保留当前设置。读取目录不启动推理，不清空历史，不中断运行中的任务。
 
+如果要列出其他 provider 的模型，先在 Codex 的 `model_providers` 中配置该 provider，再把它的 Codex 模型目录放在 `$CODEX_HOME/model-catalogs/<provider>.json`（默认在 `~/.codex` 下）。只显示可见且思考程度有效的模型，不替换默认目录。选中后，当前会话保存对应的 provider 和目录路径。能列出模型不代表上游授权已验证。
+
 按群独立路由可在当前 profile 的 `preferences.chatModelOverrides[chat_id]` 配置 `model`、`modelProvider` 和可选 `reasoningEffort`。这是管理员配置；provider 名引用现有 Codex 用户配置，不保存密钥。未绑定的群保留原模型设置；显式绑定无效或原生 Codex 返回的选择不匹配时拒绝运行，不退回订阅模型。可选 `modelCatalog` 指向描述该模型的 Codex 模型目录 JSON（`model_catalog_json`）：缺省时 Codex 会把未知 slug 按 272k/95% 兜底，长会话因此被判定超限，并用**上一个模型**做压缩，新 provider 会拒绝该模型名。
 
 `/Fast` 和 `/Ultra Fast`（也可写 `/ultrafast`，不区分大小写）只对 Codex 的管理员开放，按群或私聊保存。两档互斥，重复同一命令关闭并明确恢复标准速度，不改变模型或思考程度，也不中断正在执行的 turn。开启前查询当前模型路由的 Codex 速度能力和功能开关，不支持或无法读取时保持原设置。切换模型或 provider 后恢复标准，避免将旧档位带到不兼容的路由。设置随下一次新运行生效，不需要重启 Bridge。

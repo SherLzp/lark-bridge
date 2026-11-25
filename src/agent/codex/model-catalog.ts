@@ -1,8 +1,40 @@
 import { createInterface } from 'node:readline';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CodexConfig } from '../../config/profile-schema';
 import { mergeProcessEnv, spawnProcess } from '../../platform/spawn';
 import type { AgentModelCatalog, ModelRoute } from '../models';
+
+const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+
+/** Opt in to a configured provider without replacing Codex's native/default catalog. */
+export async function appendLocalProviderModels(catalog: AgentModelCatalog, home: string): Promise<void> {
+  const seen = new Set(catalog.models.map(entry => entry.model));
+  for (const provider of catalog.providers) {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(provider)) continue;
+    const path = join(home, 'model-catalogs', `${provider}.json`);
+    try {
+      const file = await stat(path);
+      if (!file.isFile() || file.size > 2 * 1024 * 1024) continue;
+      const entries = JSON.parse(await readFile(path, 'utf8'))?.models;
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        const model = entry?.slug;
+        if (entry?.visibility !== 'list' || typeof model !== 'string'
+          || !/^[a-zA-Z0-9][a-zA-Z0-9._:/()\-]{0,159}$/.test(model) || seen.has(model)) continue;
+        if (!Array.isArray(entry.supported_reasoning_levels)) continue;
+        const efforts: unknown[] = entry.supported_reasoning_levels.map((level: { effort?: unknown } | null) => level?.effort);
+        const defaultEffort = entry.default_reasoning_level;
+        if (!efforts.every((effort): effort is string => typeof effort === 'string' && REASONING_EFFORTS.has(effort))
+          || !efforts.includes(defaultEffort)) continue;
+        catalog.models.push({ model, modelProvider: provider, modelCatalog: path, efforts, defaultEffort });
+        seen.add(model);
+      }
+    } catch {
+      // Optional local catalogs can't take the default model selector offline.
+    }
+  }
+}
 
 /** Read the native selector without creating a thread or starting an inference. */
 export function readCodexModelCatalog(

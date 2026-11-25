@@ -266,6 +266,8 @@ To let other people or groups in, add them to one of three lists:
 
 `/model` is admin-only and reads Codex's native `model/list` in the current workspace, including each visible model's supported/default reasoning efforts. Example: `/model gpt-6-astra xhigh`. Omitting effort selects the model's catalog default. Existing `gpt6` / `ds` aliases (`ds` defaults to `max`) and `/model <slug> <provider> [effort]` remain supported. External-provider aliases also appear when their provider is configured and local `models.json` metadata is available. Invalid selections or discovery failures leave settings unchanged. Discovery starts no inference; switching preserves history and does not interrupt active tasks.
 
+To list models from another provider, register it in the effective Codex `model_providers` and put its Codex catalog in `$CODEX_HOME/model-catalogs/<provider>.json` (by default, under `~/.codex`). Only visible models with valid effort metadata are added. The existing default catalog is unchanged, and the selected chat keeps the provider and catalog path. Listing alone does not verify upstream access.
+
 `/Fast` and `/Ultra Fast` (also `/ultrafast`) are case-insensitive, admin-only Codex speed toggles, saved per chat. They are mutually exclusive. Repeating the active command explicitly selects Standard. The next fresh run uses the selection without changing the model, effort, or any active turn. Enabling requires the current Codex route to advertise that tier and its feature to be enabled; unsupported or unavailable discovery leaves the setting unchanged. Changing the model route resets an active speed override to Standard.
 
 

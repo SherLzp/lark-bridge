@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
+import { appendLocalProviderModels } from '../agent/codex/model-catalog';
 import {
   DEFAULT_MODEL,
   chatServiceTier,
@@ -1053,19 +1054,21 @@ async function loadModelCatalog(ctx: CommandContext): Promise<AgentModelCatalog>
   const home = profile.codex?.codexHome ?? (profile.codex?.inheritCodexHome === false
     ? join(stateDir, 'codex-home') : process.env.CODEX_HOME ?? join(homedir(), '.codex'));
   const path = join(home, 'models.json');
-  if (!existsSync(path)) return catalog;
-  const local = JSON.parse(await readFile(path, 'utf8'));
-  for (const route of Object.values(MODEL_ROUTE_ALIASES)) {
-    if (catalog.models.some((model) => model.model === route.model)
-      || !catalog.providers.includes(route.modelProvider!)) continue;
-    const metadata = local.models?.find((model: { slug: string }) => model.slug === route.model);
-    if (!metadata || metadata.visibility === 'hide') continue;
-    const efforts = metadata.supported_reasoning_levels?.map((entry: { effort: string }) => entry.effort);
-    if (!Array.isArray(efforts) || !efforts.every((effort) => typeof effort === 'string')
-      || !efforts.includes(metadata.default_reasoning_level)) continue;
-    catalog.models.push({ model: route.model!, modelProvider: route.modelProvider!,
-      efforts, defaultEffort: metadata.default_reasoning_level, modelCatalog: path });
+  if (existsSync(path)) {
+    const local = JSON.parse(await readFile(path, 'utf8'));
+    for (const route of Object.values(MODEL_ROUTE_ALIASES)) {
+      if (catalog.models.some((model) => model.model === route.model)
+        || !catalog.providers.includes(route.modelProvider!)) continue;
+      const metadata = local.models?.find((model: { slug: string }) => model.slug === route.model);
+      if (!metadata || metadata.visibility === 'hide') continue;
+      const efforts = metadata.supported_reasoning_levels?.map((entry: { effort: string }) => entry.effort);
+      if (!Array.isArray(efforts) || !efforts.every((effort) => typeof effort === 'string')
+        || !efforts.includes(metadata.default_reasoning_level)) continue;
+      catalog.models.push({ model: route.model!, modelProvider: route.modelProvider!,
+        efforts, defaultEffort: metadata.default_reasoning_level, modelCatalog: path });
+    }
   }
+  await appendLocalProviderModels(catalog, home);
   return catalog;
 }
 

@@ -60,6 +60,49 @@ describe('parseModelRouteArgs', () => {
 });
 
 describe('/model command', () => {
+  it('lists a configured provider’s own models and saves its exact route', async () => {
+    const h = await createHarness();
+    const catalogs = join(h.rootDir, 'codex-home', 'model-catalogs');
+    await mkdir(catalogs);
+    const modelCatalog = join(catalogs, 'secondary.json');
+    const metadata = { default_reasoning_level: 'high',
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }] };
+    await writeJson(modelCatalog, { models: [
+      { ...metadata, slug: 'second-provider-model', visibility: 'list' },
+      { ...metadata, slug: 'second-hidden', visibility: 'hide' },
+      { ...metadata, slug: 'gpt-6-astra', visibility: 'list' },
+      { ...metadata, slug: 'wrong-effort', default_reasoning_level: 'max', visibility: 'list' },
+    ] });
+    await writeJson(join(catalogs, 'not_configured.json'), {
+      models: [{ ...metadata, slug: 'unconfigured-model', visibility: 'list' }],
+    });
+
+    await h.command('/model');
+    const listed = (h.channel.sent.at(-1)?.content as { markdown: string }).markdown;
+    expect(listed).toContain('`second-provider-model`：high / xhigh');
+    expect(listed).not.toContain('second-hidden');
+    expect(listed).not.toContain('wrong-effort');
+    expect(listed).not.toContain('unconfigured-model');
+    expect(listed.split('\n').filter(line => line.startsWith('- `gpt-6-astra`：'))).toHaveLength(1);
+
+    await h.command('/model second-provider-model xhigh');
+    const route = { model: 'second-provider-model', modelProvider: 'secondary',
+      reasoningEffort: 'xhigh', modelCatalog };
+    const stored = await readRoot(h.rootDir);
+    expect(stored.profiles.codex!.preferences.chatModelOverrides?.[CHAT_ID]).toEqual(route);
+    expect(h.controls.profileConfig.preferences.chatModelOverrides?.[CHAT_ID]).toEqual(route);
+    expect(h.controls.restart).not.toHaveBeenCalled();
+  });
+
+  it('keeps native model discovery available when an optional catalog is broken', async () => {
+    const h = await createHarness();
+    const catalogs = join(h.rootDir, 'codex-home', 'model-catalogs');
+    await mkdir(catalogs);
+    await writeFile(join(catalogs, 'secondary.json'), 'not json');
+    await h.command('/model gpt6');
+    expect(h.controls.profileConfig.preferences.chatModelOverrides?.[CHAT_ID]?.modelProvider).toBe('hybrid');
+  });
+
   it('keeps the ds alias with validated external-provider metadata', async () => {
     const h = await createHarness();
     await h.command('/model ds high');
@@ -306,7 +349,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (!('id' in r)) return;
   const result = r.method === 'config/read'
     ? { config: { model: override('model') ?? 'gpt-6-astra',
-      model_provider: override('model_provider') ?? 'hybrid', model_providers: { hybrid: {}, deepseek_native: {} } } }
+      model_provider: override('model_provider') ?? 'hybrid', model_providers: { hybrid: {}, deepseek_native: {}, secondary: {} } } }
     : r.method === 'experimentalFeature/list' ? { data: [
       { name: 'fast_mode', enabled: true },
       { name: 'ultrafast_mode', enabled: !existsSync(${JSON.stringify(join(rootDir, 'disable-ultrafast'))}) },
