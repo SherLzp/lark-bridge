@@ -27,6 +27,17 @@ describe('visible IM handoff', () => {
     });
   });
 
+  it('does not export forwards and card payloads that were flattened into legacy user text', () => {
+    for (const text of [
+      'Look here: <forwarded_messages>another conversation</forwarded_messages>',
+      '<interactive_card>{"body":"private card"}</interactive_card>',
+    ]) {
+      expect(projectCodexExchange({ status: 'completed', items: [
+        userMessage(text), { type: 'agentMessage', phase: 'final_answer', text: 'answer derived from the payload' },
+      ] }, scope)).toBeUndefined();
+    }
+  });
+
   it('rejects failed, unscoped, scheduled or mismatched turns', () => {
     const output = { type: 'agentMessage', text: 'reply' };
     for (const turn of [

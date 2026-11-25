@@ -74,7 +74,9 @@ export function projectCodexExchange(value: unknown, scope: ImScope): VisibleExc
       if (context.source !== 'im' || context.chatId !== scope.chatId || context.threadId !== scope.threadId
         || context.senderType === 'bot') return;
       const input = section(text, 'user_input').text;
-      if (typeof input !== 'string') return;
+      // Older rollouts can flatten a forwarded chat or card into user text.
+      // Its enclosing IM scope does not establish the nested payload's scope.
+      if (typeof input !== 'string' || /<(?:forwarded_messages|interactive_card)\b/i.test(input)) return;
       users.push(input);
     }
   }
