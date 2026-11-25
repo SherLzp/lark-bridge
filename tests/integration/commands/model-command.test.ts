@@ -1,3 +1,4 @@
+import * as agy from '../../../src/agent/agy';
 import { CodexAppServerAdapter } from '../../../src/agent/codex/app-server';
 import * as usage from '../../../src/agent/usage';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -25,6 +26,7 @@ const roots: string[] = [];
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  vi.spyOn(agy, 'listAgyModels').mockResolvedValue([]);
 });
 
 afterEach(async () => {
@@ -216,6 +218,52 @@ describe('/model command', () => {
     });
     const stored = await readRoot(h.rootDir);
     expect(stored.profiles.codex!.preferences.chatModelOverrides?.[CHAT_ID]).toBeUndefined();
+  });
+});
+
+describe('native AGY routes', () => {
+  it('switches Gemini to AGY and GPT back to Codex without overwriting the scheduled Codex route', async () => {
+    vi.spyOn(agy, 'listAgyModels').mockResolvedValue([
+      { model: 'gemini-4-neon', modelProvider: 'agy', efforts: ['low', 'high'], defaultEffort: 'high' },
+    ]);
+    const existing = { model: 'gpt-future', modelProvider: 'hybrid', reasoningEffort: 'xhigh' };
+    const h = await createHarness({ chatModelOverrides: { [CHAT_ID]: existing } });
+    await h.command('/model');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('gemini-4-neon`（AGY）') });
+    await h.command('/model gemini-4-neon low');
+    const prefs = (await readRoot(h.rootDir)).profiles.codex?.preferences;
+    expect(prefs).toMatchObject({
+      chatAgyModels: { [CHAT_ID]: { model: 'gemini-4-neon', reasoningEffort: 'low' } },
+      chatModelOverrides: { [CHAT_ID]: existing },
+    });
+    await h.command('/Fast');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('AGY 不支持 Codex 加速') });
+    await h.command('/model gpt-6-astra xhigh');
+    const codex = (await readRoot(h.rootDir)).profiles.codex?.preferences;
+    expect(codex?.chatAgyModels?.[CHAT_ID]).toBeUndefined();
+    expect(codex?.chatModelOverrides?.[CHAT_ID]?.model).toBe('gpt-6-astra');
+  });
+
+  it('does not send AGY models through any Codex provider or pick an unverified Gemini model', async () => {
+    vi.spyOn(agy, 'listAgyModels').mockResolvedValue([
+      { model: 'gemini-4-neon', modelProvider: 'agy', efforts: ['low'], defaultEffort: 'low' },
+    ]);
+    const h = await createHarness();
+    const before = await readRoot(h.rootDir);
+    for (const args of ['gemini-4-neon hybrid low', 'gemini-4-carbon', 'gemini-4-neon xhigh']) {
+      await h.command('/model ' + args);
+      expect((await readRoot(h.rootDir))).toEqual(before);
+    }
+  });
+
+  it('does not activate AGY if the current profile is not full access', async () => {
+    const list = vi.spyOn(agy, 'listAgyModels').mockResolvedValue([]);
+    const h = await createHarness();
+    h.controls.profileConfig.permissions.defaultAccess = 'read-only';
+    await h.command('/model gemini-4-neon');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('全权限') });
+    expect(list).not.toHaveBeenCalled();
+    expect((await readRoot(h.rootDir)).profiles.codex?.preferences.chatAgyModels).toBeUndefined();
   });
 });
 

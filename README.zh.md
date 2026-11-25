@@ -149,9 +149,9 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/resume` | 恢复同 agent、工作目录、权限模式兼容的历史会话 |
 | `/status` | 查看 profile、agent、工作目录、会话、lark-cli 身份和运行状态 |
 | `/config` | 调整展示偏好、访问控制和 lark-cli 身份策略 |
-| `/model` | 查看本对话模型与速度，以及 Codex 可选模型与思考程度 |
+| `/model` | 查看本对话模型，以及可用的 Codex 和原生 AGY 模型 |
 | `/model <模型名> [思考程度]` | 切换本群/私聊模型；下一条消息生效，不重启 |
-| `/model default` | 清除本对话覆盖，跟随账号默认 |
+| `/model default` | 切回 Codex 并使用账号默认模型 |
 | `/usage` | 查看本机 Codex（ChatGPT）和 AGY（Antigravity）的剩余额度，仅管理员可用 |
 | `/Fast`、`/Ultra Fast` | 开启对应的 Codex 加速；再次发送同一命令恢复标准速度 |
 | `/invite user @某人` | 允许用户私聊使用 bot |
@@ -194,6 +194,27 @@ Codex 明确标记的 commentary（完整阶段进展、确认问题）会独立
 按群独立路由可在当前 profile 的 `preferences.chatModelOverrides[chat_id]` 配置 `model`、`modelProvider` 和可选 `reasoningEffort`。这是管理员配置；provider 名引用现有 Codex 用户配置，不保存密钥。未绑定的群保留原模型设置；显式绑定无效或原生 Codex 返回的选择不匹配时拒绝运行，不退回订阅模型。可选 `modelCatalog` 指向描述该模型的 Codex 模型目录 JSON（`model_catalog_json`）：缺省时 Codex 会把未知 slug 按 272k/95% 兜底，长会话因此被判定超限，并用**上一个模型**做压缩，新 provider 会拒绝该模型名。
 
 `/Fast` 和 `/Ultra Fast`（也可写 `/ultrafast`，不区分大小写）只对 Codex 的管理员开放，按群或私聊保存。两档互斥，重复同一命令关闭并明确恢复标准速度，不改变模型或思考程度，也不中断正在执行的 turn。开启前查询当前模型路由的 Codex 速度能力和功能开关，不支持或无法读取时保持原设置。切换模型或 provider 后恢复标准，避免将旧档位带到不兼容的路由。设置随下一次新运行生效，不需要重启 Bridge。
+
+### 原生 AGY 和剩余额度
+
+在全权限 Codex profile 里，如果本机已登录的 AGY 提供相应模型，管理员可从
+`/model` 选择 `gemini-4-hydrogen`、`gemini-4-neon` 或 `gemini-4-carbon`。
+例如 `/model gemini-4-neon low`。选 GPT 或发 `/model default` 切回 Codex。
+仅影响本群或私聊下一次 IM 运行，不打断正在跑的任务，不影响会议、任务或调度。
+
+Bridge 通过 [官方 ACP](https://antigravity.google/docs/ide/extensions/acp/#other-clients)
+启动原生 `agy acp`，不用反代，也不导出 OAuth 凭据。只有机器人所有者或管理员
+可以发起 AGY 运行。运行保留 AGY 的 `--sandbox`，沿用当前 profile 的全权限设置，
+加 `--dangerously-skip-permissions` 自动批准工具操作。不放宽受限 profile 的权限；
+AGY 运行失败不会自动切回 Codex。
+
+Codex 和 AGY 各自保留原生会话。换执行器时接上当前群或话题最近最多 8 轮已完成
+的对话文本，不带附件、引用、转发、工具输出、审批或其他群的历史。工作目录和权限
+不同的会话不会互用。`/new` 重置当前范围内两边的会话；Codex 加速档位不适用于 AGY。
+
+`/usage` 只允许管理员发起，分别查询本机 Codex 的 ChatGPT 登录和 AGY 的原生额度，
+有重置时间时显示 UTC。不代表其他 Codex provider 的额度。AGY 查询需要 Linux/macOS
+及 Python 3；未返回或查不到的额度不会显示成 0。
 
 ## lark-cli 身份策略
 

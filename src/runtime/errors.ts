@@ -3,6 +3,7 @@ import type { AgentPreflightDiagnostic, AgentPreflightErrorCode } from '../agent
 export type RunRejectedCode =
   | 'pool-full'
   | 'policy-expired'
+  | 'policy-changed'
   | 'reconnect-in-progress'
   | 'run-already-active';
 export type SpawnFailedCode =

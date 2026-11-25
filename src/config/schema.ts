@@ -91,6 +91,11 @@ export interface AppAccess {
 
 export type CodexServiceTier = 'default' | 'priority' | 'fast' | 'ultrafast';
 
+export interface AgyModelSelection {
+  model: string;
+  reasoningEffort: string;
+}
+
 export interface AppPreferences {
   /** Reply rendering mode for IM (group/p2p) messages. Default 'card'. */
   messageReply?: MessageReplyMode;
@@ -128,6 +133,8 @@ export interface AppPreferences {
     reasoningEffort?: string;
     modelCatalog?: string;
   }>;
+  /** Native Gemini executor for IM only; leaves other Codex callers unchanged. */
+  chatAgyModels?: Record<string, AgyModelSelection>;
   /** Explicit Codex speed per chat. 'default' disables acceleration even on a resumed thread. */
   chatServiceTiers?: Record<string, CodexServiceTier>;
   /**

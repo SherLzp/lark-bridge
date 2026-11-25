@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CodexConfig } from '../../config/profile-schema';
 import { mergeProcessEnv, spawnProcess } from '../../platform/spawn';
@@ -8,7 +9,7 @@ import type { AgentModelCatalog, ModelRoute } from '../models';
 const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
 /** Opt in to a configured provider without replacing Codex's native/default catalog. */
-export async function appendLocalProviderModels(catalog: AgentModelCatalog, home: string): Promise<void> {
+async function appendLocalProviderModels(catalog: AgentModelCatalog, home: string): Promise<void> {
   const seen = new Set(catalog.models.map(entry => entry.model));
   for (const provider of catalog.providers) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(provider)) continue;
@@ -41,9 +42,9 @@ export function readCodexModelCatalog(
   config: CodexConfig, cwd: string, profileStateDir: string,
   speedRoute?: ModelRoute,
 ): Promise<AgentModelCatalog> {
-  return new Promise((resolve, reject) => {
-    const home = config.codexHome
-      ?? (config.inheritCodexHome === false ? join(profileStateDir, 'codex-home') : process.env.CODEX_HOME);
+  const home = config.codexHome
+    ?? (config.inheritCodexHome === false ? join(profileStateDir, 'codex-home') : process.env.CODEX_HOME);
+  return new Promise<AgentModelCatalog>((resolve, reject) => {
     const child = spawnProcess(config.binaryPath, [
       'app-server', '--stdio',
       ...(speedRoute?.model ? ['-c', `model=${JSON.stringify(speedRoute.model)}`] : []),
@@ -147,5 +148,8 @@ export function readCodexModelCatalog(
       }
     });
     request('initialize', { clientInfo: { name: 'lark_model_selector', version: '1' } });
+  }).then(async catalog => {
+    if (!speedRoute) await appendLocalProviderModels(catalog, home ?? join(homedir(), '.codex'));
+    return catalog;
   });
 }

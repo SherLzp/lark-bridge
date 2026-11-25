@@ -1,6 +1,8 @@
 import type { AgentCapability } from '../agent/capability';
 import { chatServiceTier, resolveRunModel } from '../agent/models';
-import type { AgentEvent } from '../agent/types';
+import { allowsAgy, isAgyModel } from '../agent/agy';
+import type { AgentAdapter, AgentEvent } from '../agent/types';
+import type { AgyModelSelection } from '../config/schema';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
 import {
@@ -17,7 +19,8 @@ import {
 } from '../policy/workspace';
 import type { RunExecution, RunExecutor } from '../runtime/run-executor';
 import { RunRejected, type RunRejectedCode } from '../runtime/errors';
-import type { SessionCatalog } from '../session/catalog';
+import type { SessionCatalog, SessionCatalogIdentity } from '../session/catalog';
+import { planImHandoff, type ImHandoffPlan } from '../session/im-handoff';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 
@@ -35,6 +38,12 @@ export interface StartRunFlowInput {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   executor: RunExecutor;
+  /** Supplied only by the admitted IM entrypoint, never by jobs or meetings. */
+  im?: {
+    profileDir: string;
+    agy?: { adapter: AgentAdapter; selection: AgyModelSelection };
+    stillAuthorized(): boolean;
+  };
   now: number;
   stopGraceMs?: number;
   nowait?: boolean;
@@ -49,7 +58,8 @@ export interface StartRunFlowInput {
 export type RunFlowRejectCode =
   | WorkingDirectoryRejectReason
   | RunPolicyReject['rejectReason']['code']
-  | RunRejectedCode;
+  | RunRejectedCode
+  | 'handoff-unavailable';
 
 export type StartRunFlowResult =
   | {
@@ -58,6 +68,7 @@ export type StartRunFlowResult =
       policy: RunPolicyAllow;
       cwdRealpath: string;
       resumeFrom?: string;
+      imHandoff?: ImHandoffPlan;
     }
   | {
       ok: false;
@@ -113,20 +124,33 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     };
   }
 
+  const { agentKind, preferences, codex } = input.profileConfig;
+  const chatId = 'chatId' in input.scope ? input.scope.chatId : undefined;
+  const im = input.scope.source === 'im' && !input.originScopeId && chatId ? input.im : undefined;
+  const agy = im?.agy;
+  if (agy && (!allowsAgy(input.profileConfig) || !codex || !input.sessionCatalog
+    || !isAgyModel(agy.selection?.model) || typeof agy.selection?.reasoningEffort !== 'string'
+    || !agy.selection.reasoningEffort.trim() || !['owner', 'allowed-admin'].includes(input.access.reason)
+    || input.attachments.length)) {
+    return { ok: false, workspace, rejectReason: { code: 'access-denied',
+      userVisible: '当前会话不符合 AGY 的权限或文本要求，本次未发送给 AGY。' } };
+  }
+
   let resumeFrom: string | undefined;
   let sessionId: string | undefined;
   let threadId: string | undefined;
   let forkSession = false;
+  const identity: SessionCatalogIdentity = {
+    scopeId: input.scopeId,
+    agentId: agy ? 'agy' : input.capability.agentId,
+    cwdRealpath: workspace.cwdRealpath,
+    policyFingerprint: policy.policyFingerprint,
+  };
   const scopes = [input.scopeId];
   if (input.originScopeId && input.originScopeId !== input.scopeId) scopes.push(input.originScopeId);
   for (const scopeId of scopes) {
-    const catalogEntry = input.sessionCatalog?.activeFor({
-      scopeId,
-      agentId: input.capability.agentId,
-      cwdRealpath: workspace.cwdRealpath,
-      policyFingerprint: policy.policyFingerprint,
-    });
-    if (catalogEntry?.agentId === 'claude') {
+    const catalogEntry = input.sessionCatalog?.activeFor({ ...identity, scopeId });
+    if (catalogEntry?.agentId === 'claude' || catalogEntry?.agentId === 'agy') {
       sessionId = catalogEntry.sessionId;
       resumeFrom = sessionId;
     } else if (catalogEntry?.agentId === 'codex') {
@@ -147,20 +171,32 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     }
   }
 
-  const { agentKind, preferences } = input.profileConfig;
-  const chatId = 'chatId' in input.scope ? input.scope.chatId : undefined;
+  let imHandoff: ImHandoffPlan | undefined;
+  if (im && codex && chatId && input.sessionCatalog && agentKind === 'codex') {
+    try {
+      imHandoff = await planImHandoff({ catalog: input.sessionCatalog, identity, codex,
+        scope: { chatId, threadId: input.scope.threadId }, profileDir: im.profileDir, prompt: policy.prompt,
+      });
+    } catch (err) {
+      return { ok: false, workspace, rejectReason: { code: 'handoff-unavailable',
+        userVisible: err instanceof Error ? err.message : '无法接续此前会话，本次未启动。' } };
+    }
+  }
   let execution: RunExecution;
   try {
     execution = await input.executor.submit({
       scopeId: input.scopeId,
-      policy,
+      policy: imHandoff ? { ...policy, prompt: imHandoff.prompt } : policy,
+      ...(im ? { stillAuthorized: () => im.stillAuthorized() && (imHandoff?.current() ?? true) } : {}),
+      adapter: agy?.adapter,
       sessionId,
       threadId,
       forkSession,
-      ...resolveRunModel(agentKind, preferences, chatId),
-      serviceTier: agentKind === 'codex' ? chatServiceTier(preferences, chatId) : undefined,
+      ...(agy ? { model: agy.selection.model, reasoningEffort: agy.selection.reasoningEffort }
+        : resolveRunModel(agentKind, preferences, chatId)),
+      serviceTier: !agy && agentKind === 'codex' ? chatServiceTier(preferences, chatId) : undefined,
       images:
-        input.capability.agentId === 'codex'
+        !agy && input.capability.agentId === 'codex'
           ? policy.attachments
               .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
               .map((attachment) => attachment.path)
@@ -195,6 +231,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     policy,
     cwdRealpath: workspace.cwdRealpath,
     ...(resumeFrom ? { resumeFrom } : {}),
+    ...(imHandoff ? { imHandoff } : {}),
   };
 }
 

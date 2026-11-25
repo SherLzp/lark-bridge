@@ -149,9 +149,9 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/resume` | Resume compatible history for the same agent, working directory, and permission mode |
 | `/status` | Show profile, agent, working directory, session, lark-cli identity, and run state |
 | `/config` | Adjust presentation preferences, access settings, and lark-cli identity policy |
-| `/model` | Show this chat's model and speed, plus available Codex models and reasoning efforts |
+| `/model` | Show this chat's model and available Codex and native Antigravity choices |
 | `/model <model> [effort]` | Switch this chat; effective on the next message without restarting |
-| `/model default` | Clear this chat override and follow account defaults |
+| `/model default` | Switch back to Codex and follow its account defaults |
 | `/usage` | Show native Codex (ChatGPT) and Antigravity quotas for the local accounts (admin only) |
 | `/Fast`, `/Ultra Fast` | Toggle this chat's Codex speed; repeat the same command to restore Standard |
 | `/invite user @name` | Allow a user to use the bot in DMs |
@@ -184,6 +184,35 @@ For long runs, COT records elapsed time and the latest observed execution event 
 Explicit Codex commentary is sent immediately as an independent reply in the original chat/thread, regardless of COT health. Both commentary and recovery use the native `post` / `md` element, like final replies, so Lark renders bold, lists, code and links rather than displaying literal Markdown in a `text` message. The formatter preserves the agent's original prose. Stable UUIDs make bounded retries safe. Only receipted chunks are excluded from the final/interruption backlog; unconfirmed chunks remain available there. Reasoning summaries and legacy text without an explicit phase are not routed through this independent output.
 
 Operator-owned `preferences.chatModelOverrides[chat_id]` selects `model`, `modelProvider`, and optional `reasoningEffort` for one chat. Provider names reference existing Codex user configuration; no credentials are stored here. Other chats retain their existing selection. Invalid explicit routes or mismatched native Codex selections fail closed rather than falling back to the subscription provider. Optional `modelCatalog` names the Codex model catalog JSON (`model_catalog_json`) describing that model: without it Codex resolves an unknown slug to 272k/95% metadata, so a long thread looks over budget and gets compacted against the previous model, which the new provider rejects.
+
+### Native Antigravity and account quotas
+
+On a full-access Codex profile, an admin can select `gemini-4-hydrogen`,
+`gemini-4-neon`, or `gemini-4-carbon` if the locally installed and signed-in
+Antigravity CLI advertises them. For example, use `/model gemini-4-neon low`.
+Selecting a GPT model or using `/model default` returns to Codex. This changes
+the executor for new IM turns in this chat, not for a turn already in progress,
+a meeting, a task, or a scheduled run.
+
+The bridge talks to the [official Antigravity ACP client interface](https://antigravity.google/docs/ide/extensions/acp/#other-clients)
+via `agy acp`. It does not proxy Gemini inference or export OAuth credentials.
+Only the bot owner and admins can run AGY from IM. This route keeps AGY's
+sandbox enabled and uses its native automatic tool approval option
+(`--dangerously-skip-permissions`) under the profile's existing full-access
+policy. A restricted profile cannot enable this route, and AGY errors do not
+fall back to Codex.
+
+Codex threads and AGY sessions stay separate and are bound to this profile,
+chat or topic, workspace, and policy. The bridge hands over up to eight recent
+completed text exchanges, not attachments, quoted or forwarded payloads, tool
+outputs, approvals, or other chats' history. The receiving native session is
+reused on subsequent turns, and `/new` resets both bindings in the current
+scope. Codex speed settings do not apply to AGY.
+
+`/usage` is admin-only. It queries the local Codex ChatGPT login and native AGY
+quota windows separately, with reset times in UTC when reported. It does not
+report quotas of other Codex providers. The AGY quota reader needs Python 3 and
+a POSIX terminal (Linux/macOS); an unavailable source stays unknown.
 
 ## lark-cli identity policy
 

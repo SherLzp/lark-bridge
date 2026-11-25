@@ -153,7 +153,7 @@ export async function saveAccountConfig(
   state.cfg = runtimeProfileConfig(root, state.profile);
 }
 
-type ChatRoutingPreferences = Pick<AppPreferences, 'chatModelOverrides' | 'chatServiceTiers'>;
+type ChatRoutingPreferences = Pick<AppPreferences, 'chatModelOverrides' | 'chatServiceTiers' | 'chatAgyModels'>;
 
 /** Merge only the changed chat settings under the existing profile lock. */
 export async function updateChatRoutingPreferences(
@@ -205,7 +205,7 @@ export async function savePreferencesConfig(
     },
   };
   // Forms may carry an old snapshot; only chat commands own these fields.
-  const { chatModelOverrides: _routes, chatServiceTiers: _tiers, ...formPreferences } = preferences;
+  const { chatModelOverrides: _routes, chatServiceTiers: _tiers, chatAgyModels: _agy, ...formPreferences } = preferences;
   await withConfigFileLock(state.configPath, async () => {
     const root = await loadRootConfig(state.configPath);
     if (!root) {

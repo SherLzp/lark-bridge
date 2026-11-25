@@ -18,6 +18,8 @@ export interface RunExecutorDeps {
 export interface SubmitRunInput {
   scopeId: string;
   policy: RunPolicyAllow;
+  adapter?: AgentAdapter;
+  stillAuthorized?: () => boolean;
   sessionId?: string;
   threadId?: string;
   forkSession?: boolean;
@@ -67,6 +69,7 @@ export class RunExecutor {
 
   async submit(input: SubmitRunInput): Promise<RunExecution> {
     const submittedAt = this.now();
+    const agent = input.adapter ?? this.agent;
     if (input.policy.expiresAt <= this.now()) {
       throw new RunRejected('policy-expired', 'run policy expired before spawn');
     }
@@ -117,7 +120,7 @@ export class RunExecutor {
     };
     let run: AgentRun;
     try {
-      await this.agent.prepareRun?.(runOptions);
+      await agent.prepareRun?.(runOptions);
     } catch (err) {
       release();
       releaseScope();
@@ -133,16 +136,20 @@ export class RunExecutor {
       );
     }
     try {
-      run = this.agent.run(runOptions);
+      if (input.stillAuthorized && !input.stillAuthorized()) {
+        throw new RunRejected('policy-changed', 'run scope or policy changed before spawn');
+      }
+      run = agent.run(runOptions);
     } catch (err) {
       release();
       releaseScope();
+      if (err instanceof RunRejected) throw err;
       throw new SpawnFailed('agent spawn failed', err);
     }
     const dimensions = {
       runId,
       profile: input.observability?.profile ?? 'unknown',
-      agent: input.observability?.agent ?? this.agent.id,
+      agent: input.observability?.agent ?? agent.id,
       scope: input.scopeId,
       source: input.observability?.source ?? 'unknown',
       stage: input.observability?.stage ?? 'submit',

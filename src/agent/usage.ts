@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { CodexConfig } from '../config/profile-schema';
 import { mergeProcessEnv } from '../platform/spawn';
+import { agyProcessEnv } from './agy';
 import { StdioRpc, rpcObject } from './stdio-rpc';
 
 export interface QuotaRow {
@@ -72,7 +73,10 @@ export async function readCodexQuota(config: CodexConfig, cwd: string, profileSt
     await rpc.request('initialize', { clientInfo: { name: 'lark-channel-bridge', version: '1' } });
     rpc.notify('initialized');
     return codexQuotaRows(await rpc.request('account/rateLimits/read'));
-  } finally { rpc.close(); }
+  } finally {
+    rpc.close();
+    await rpc.exited;
+  }
 }
 
 // GNU/Linux/macOS only: start the official CLI without a prompt and read only
@@ -126,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix='bridge-agy-quota-') as temp:
 
 export async function readAgyQuota(binary = 'agy'): Promise<QuotaRow[]> {
   const { stdout } = await promisify(execFile)('python3', ['-c', AGY_STATUS_PROBE, binary],
-    { timeout: 12_000, maxBuffer: 64 * 1024 });
+    { timeout: 12_000, maxBuffer: 64 * 1024, env: agyProcessEnv() });
   return stdout.trim() ? agyQuotaRows(JSON.parse(stdout)) : [];
 }
 

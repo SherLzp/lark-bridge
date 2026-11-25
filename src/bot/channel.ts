@@ -8,6 +8,7 @@ import type {
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { dirname, join } from 'node:path';
+import { AgyAdapter, allowsAgy } from '../agent/agy';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, modelRouteNotice, resolveRunModel } from '../agent/models';
 import {
@@ -50,7 +51,7 @@ import {
   toPolicyAttachment,
   toPromptAttachment,
 } from '../media/attachment';
-import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { canRunAdminCommand, canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -73,7 +74,7 @@ import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quo
 import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
-import type { AppPaths } from '../config/app-paths';
+import { resolveAppPaths, type AppPaths } from '../config/app-paths';
 import {
   consumeCotEvents,
   CotClient,
@@ -187,6 +188,7 @@ export interface BridgeChannel {
 export interface StartChannelDeps {
   cfg: AppConfig;
   agent: AgentAdapter;
+  agyAgent?: AgentAdapter;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
@@ -204,6 +206,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // so /config bumps take effect for the next run.
   const pool = new ProcessPool(() => getMaxConcurrentRuns(controls.cfg));
   const executor = new RunExecutor({ agent, pool, activeRuns });
+  const imPaths = resolveAppPaths({ rootDir: dirname(controls.configPath), profile: controls.profile });
+  const agyAgent = deps.agyAgent ?? new AgyAdapter({ lark: {
+    profile: imPaths.profile, rootDir: imPaths.rootDir,
+    larkCliSourceConfigFile: imPaths.larkCliSourceConfigFile, larkCliConfigDir: imPaths.larkCliConfigDir,
+  } });
 
   // Resolve the App Secret to plaintext. The config field can be a literal
   // string, a "${VAR}" template, or a {source, id} SecretRef referencing
@@ -225,6 +232,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // switch can inject a one-time "model changed" note into the next (resumed)
   // prompt. In-memory only: on restart the first run re-seeds silently.
   const lastRunModelByScope = new Map<string, string>();
+  // A command may change routes while the debounce queue still has old work.
+  // Never send that queued input to a different executor without a new message.
+  const admittedToAgy = new WeakMap<NormalizedMessage, boolean>();
   const cotClient = new CotClient({
     tenant: cfg.accounts.app.tenant,
     appId: cfg.accounts.app.id,
@@ -324,6 +334,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         await runAgentBatch({
           channel,
           executor,
+          agyAgent,
+          profileDir: imPaths.profileDir,
           sessions,
           sessionCatalog,
           workspaces,
@@ -334,6 +346,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           callbackAuth,
           activePolicyFingerprints,
           lastRunModelByScope,
+          admittedToAgy,
           scope,
           mode,
         });
@@ -368,6 +381,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           logThreadModeOverride,
           executor,
           pool,
+          lastRunModelByScope,
+          admittedToAgy,
         }),
       ).catch((err) => log.fail('intake', err));
     },
@@ -660,6 +675,8 @@ interface IntakeDeps {
   controls: Controls;
   chatModeCache: ChatModeCache;
   logThreadModeOverride: LogThreadModeOverride;
+  lastRunModelByScope: Map<string, string>;
+  admittedToAgy: WeakMap<NormalizedMessage, boolean>;
   executor: RunExecutor;
   pool: ProcessPool;
 }
@@ -687,6 +704,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     logThreadModeOverride,
     executor,
     pool,
+    lastRunModelByScope,
+    admittedToAgy,
   } = deps;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
@@ -828,12 +847,27 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  const agy = Boolean(selectedAgy(controls, msg.chatId));
+  if (agy) {
+    const denied = !mayRunAgy(controls, emsg) ? '只有机器人所有者和管理员可以发起 AGY 运行。'
+      : !supportsAgyInput(emsg) ? AGY_TEXT_ONLY : undefined;
+    if (denied) {
+      await channel.send(msg.chatId, { markdown: denied }, {
+        replyTo: msg.messageId, ...(chatMode === 'topic' && threadId ? { replyInThread: true } : {}),
+      });
+      return;
+    }
+  }
+
+  admittedToAgy.set(emsg, agy);
   const instruction = stripAttachmentRefs(
     emsg.content,
     emsg.resources.map((resource) => resource.fileKey),
   ).trim();
   const attachmentOnly = emsg.resources.length > 0 && instruction === '';
-  const handle = activeRuns.get(scope);
+  const currentModel = lastRunModelByScope.get(scope);
+  const routeUnchanged = () => !currentModel || currentModel === JSON.stringify(imModelRoute(controls, msg.chatId));
+  const handle = routeUnchanged() ? activeRuns.get(scope) : undefined;
   const deliver = async () => {
     // /stop and /new must win even while a quote or attachment is downloading.
     if (handle?.interrupted) return;
@@ -848,7 +882,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         const images = attachments
           .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
           .map((attachment) => attachment.absPath);
-        if (activeRuns.get(scope) === handle && await activeRuns.steerFollowUp(
+        if (routeUnchanged() && activeRuns.get(scope) === handle && await activeRuns.steerFollowUp(
           scope, buildPrompt(batch, promptAttachments, quotes, [], channel.botIdentity, attachmentInstructions), images,
         )) {
           log.info('intake', 'follow-up-steered', { scope, msgId: emsg.messageId });
@@ -864,7 +898,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       }
     }
     if (handle?.interrupted) return;
-    if (instruction && activeRuns.get(scope) === handle && activeRuns.interruptForFollowUp(scope)) {
+    if (instruction && routeUnchanged() && activeRuns.get(scope) === handle && activeRuns.interruptForFollowUp(scope)) {
       log.info('intake', 'follow-up-interrupt', { scope, msgId: emsg.messageId });
     }
     let size = 0;
@@ -981,9 +1015,32 @@ async function prepareMessageContext(
   };
 }
 
+function selectedAgy(controls: Controls, chatId: string) {
+  const profile = controls.profileConfig;
+  return profile.agentKind === 'codex' ? profile.preferences.chatAgyModels?.[chatId] : undefined;
+}
+
+function imModelRoute(controls: Controls, chatId: string) {
+  const profile = controls.profileConfig;
+  const agy = selectedAgy(controls, chatId);
+  return agy ? { ...agy, modelProvider: 'agy' } : resolveRunModel(profile.agentKind, profile.preferences, chatId);
+}
+
+const AGY_TEXT_ONLY = 'AGY 现在只接收文本，不发送附件、卡片或转发内容。可发纯文本，或切回 Codex。';
+
+function supportsAgyInput(msg: NormalizedMessage): boolean {
+  return msg.resources.length === 0 && !['interactive', 'merge_forward'].includes(msg.rawContentType);
+}
+
+function mayRunAgy(controls: Controls, msg: NormalizedMessage): boolean {
+  return senderTypeOf(msg) !== 'bot' && canRunAdminCommand(controls.profileConfig, controls, msg.senderId).ok;
+}
+
 interface RunBatchDeps {
   channel: LarkChannel;
   executor: RunExecutor;
+  agyAgent: AgentAdapter;
+  profileDir: string;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
@@ -994,6 +1051,7 @@ interface RunBatchDeps {
   callbackAuth?: CallbackAuth;
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
+  admittedToAgy: WeakMap<NormalizedMessage, boolean>;
   scope: string;
   mode: ChatMode;
 }
@@ -1002,6 +1060,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const {
     channel,
     executor,
+    agyAgent,
+    profileDir,
     sessions,
     sessionCatalog,
     workspaces,
@@ -1012,6 +1072,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     callbackAuth,
     activePolicyFingerprints,
     lastRunModelByScope,
+    admittedToAgy,
     scope,
     mode,
   } = deps;
@@ -1023,71 +1084,59 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const chatId = firstMsg.chatId;
   const threadId = firstMsg.threadId;
 
-  const { attachments, promptAttachments, attachmentInstructions, quotes, batchIds, quoteTargets } =
-    await prepareMessageContext(batch, mode, channel, media, controls.profileConfig);
-
-  // Topic upstream context. When the bot is pulled into a topic for the FIRST
-  // time (no session yet for this scope), the topic's earlier messages — the
-  // root question that may never have @-mentioned the bot, plus prior replies —
-  // live nowhere the agent can see them. Fetch them so it isn't blind to what
-  // the user is pointing at. An already-engaged topic keeps that history in its
-  // resumed session, so we skip the fetch there.
-  let topicContext: QuotedContext[] = [];
-  if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
-    const exclude = new Set([...batchIds, ...quoteTargets]);
-    topicContext = await fetchTopicContext(channel, threadId, {
-      maxMessages: 40,
-      excludeIds: exclude,
-    });
-    if (topicContext.length > 0) {
-      log.info('topic', 'context-fetched', {
-        scope,
-        threadId,
-        count: topicContext.length,
-      });
-    }
-  }
-
-  // Detect a model switch since this scope's last run. When resuming an
-  // existing conversation the transcript still claims the old model, so tell
-  // the (now-switched) agent its model changed — otherwise it keeps echoing
-  // the previously-announced model. Only fires when a prior model was seen
-  // for this scope (never on the first run) and the selection actually
-  // changed. `requestedModel` (the `--model` value, or undefined for default)
-  // is reused below to log requested-vs-actual against the init event.
-  const agentKind = controls.profileConfig.agentKind;
-  const modelPref = controls.profileConfig.preferences.model;
-  const route = resolveRunModel(agentKind, controls.profileConfig.preferences, chatId);
-  const modelSelection = JSON.stringify(route);
-  const requestedModel = route.model;
-  const prevModel = lastRunModelByScope.get(scope);
-  const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
-  lastRunModelByScope.set(scope, modelSelection);
-  const notice = modelRouteNotice(route, modelSwitched, modelLabel(agentKind, modelPref));
-  const extraInstructions = notice ? [...attachmentInstructions, notice] : attachmentInstructions;
-
-  const prompt = buildPrompt(
-    batch,
-    promptAttachments,
-    quotes,
-    topicContext,
-    channel.botIdentity,
-    extraInstructions,
-  );
-  log.info('prompt', 'built', {
-    promptChars: prompt.length,
-    quotes: quotes.length,
-    topicContext: topicContext.length,
-    ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
-  });
-
-  // For topic groups: thread the reply so it lands in the same topic as the
-  // user's message. Otherwise the SDK posts at top level and the user's
-  // topic discussion breaks visually.
   const sendOpts = {
     replyTo: lastMsg.messageId,
     ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
   };
+  const profile = controls.profileConfig;
+  const generation = sessionCatalog?.generationFor(scope);
+  const requestedCwd = workspaces.cwdFor(scope) ?? profile.workspaces.default;
+  const agy = selectedAgy(controls, chatId);
+  if (batch.some(msg => (admittedToAgy.get(msg) ?? false) !== Boolean(agy))) {
+    await channel.send(chatId, { markdown: '排队期间切换了 Codex 或 AGY，这批消息未发送给新执行器。请重新发一次。' }, sendOpts);
+    return;
+  }
+  const route = imModelRoute(controls, chatId);
+  const modelSelection = JSON.stringify(route);
+  const requestedModel = route.model;
+  const mayStartAgy = () => allowsAgy(controls.profileConfig)
+    && batch.every(msg => msg.chatId === chatId && msg.threadId === threadId && mayRunAgy(controls, msg));
+  if (agy && (!mayStartAgy() || (mode === 'topic' && !threadId))) {
+    await channel.send(chatId, { markdown: '当前身份或话题范围无法通过 AGY 校验，本次未启动。' }, sendOpts);
+    return;
+  }
+
+  let prompt: string;
+  let attachments: Awaited<ReturnType<typeof prepareMessageContext>>['attachments'] = [];
+  if (agy) {
+    if (batch.some(msg => !supportsAgyInput(msg))) {
+      await channel.send(chatId, { markdown: AGY_TEXT_ONLY }, sendOpts);
+      return;
+    }
+    prompt = batch.map(msg => msg.content.trim()).filter(Boolean).join('\n\n');
+    if (!prompt) {
+      await channel.send(chatId, { markdown: '请发一条有正文的消息给 AGY。' }, sendOpts);
+      return;
+    }
+  } else {
+    const prepared = await prepareMessageContext(batch, mode, channel, media, profile);
+    attachments = prepared.attachments;
+    // A fresh topic can include its prior discussion for Codex. AGY receives only
+    // accepted text and the scoped handoff, never this separate history fetch.
+    const topicContext = mode === 'topic' && threadId && !sessions.getRaw(scope)
+      ? await fetchTopicContext(channel, threadId, {
+          maxMessages: 40, excludeIds: new Set([...prepared.batchIds, ...prepared.quoteTargets]),
+        }) : [];
+    const prevModel = lastRunModelByScope.get(scope);
+    const switched = prevModel !== undefined && prevModel !== modelSelection;
+    const notice = modelRouteNotice(route, switched, modelLabel(profile.agentKind, profile.preferences.model));
+    const extraInstructions = notice ? [...prepared.attachmentInstructions, notice] : prepared.attachmentInstructions;
+    prompt = buildPrompt(batch, prepared.promptAttachments, prepared.quotes, topicContext, channel.botIdentity, extraInstructions);
+    log.info('prompt', 'built', { promptChars: prompt.length, quotes: prepared.quotes.length, topicContext: topicContext.length,
+      ...(switched ? { modelSwitchedTo: modelSelection } : {}),
+    });
+  }
+
   log.info('flush', 'reply-target', {
     scope,
     mode,
@@ -1097,20 +1146,18 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyInThread: sendOpts.replyInThread === true,
   });
 
-  const accessDecision =
-    firstMsg.chatType === 'p2p'
-      ? canUseDm(controls.profileConfig, controls, firstMsg.senderId)
-      : canUseGroup(controls.profileConfig, controls, firstMsg.chatId, firstMsg.senderId);
+  const accessFor = (msg: NormalizedMessage) => msg.chatType === 'p2p'
+    ? canUseDm(controls.profileConfig, controls, msg.senderId)
+    : canUseGroup(controls.profileConfig, controls, msg.chatId, msg.senderId);
+  const accessDecision = agy ? canRunAdminCommand(profile, controls, firstMsg.senderId) : accessFor(firstMsg);
   const scopeContext: ScopeContext = {
-    source: 'im',
-    chatId,
-    actorId: firstMsg.senderId,
-    ...(threadId ? { threadId } : {}),
+    source: 'im', chatId, actorId: firstMsg.senderId, ...(threadId ? { threadId } : {}),
   };
-  const capability =
-    controls.profileConfig.agentKind === 'codex'
-      ? codexCapability(controls.profileConfig)
-      : claudeCapability(controls.profileConfig);
+  const capability = profile.agentKind === 'codex' ? codexCapability(profile) : claudeCapability(profile);
+  const policyShape = (p: Controls['profileConfig']) => JSON.stringify([
+    p.agentKind, p.permissions, p.access, p.mode, p.attachments, p.codex,
+  ]);
+  const originalPolicy = policyShape(profile);
   const flow = await startRunFlow({
     scopeId: scope,
     scope: scopeContext,
@@ -1118,16 +1165,25 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     attachments: attachments.map(toPolicyAttachment),
     access: accessDecision,
     capability,
-    profileConfig: controls.profileConfig,
+    profileConfig: profile,
     sessions,
     sessionCatalog,
     workspaces,
     executor,
+    ...(profile.agentKind === 'codex' ? { im: {
+      profileDir,
+      ...(agy ? { agy: { adapter: agyAgent, selection: agy } } : {}),
+      stillAuthorized: () => generation === sessionCatalog?.generationFor(scope)
+        && requestedCwd === (workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default)
+        && policyShape(controls.profileConfig) === originalPolicy
+        && JSON.stringify(imModelRoute(controls, chatId)) === modelSelection
+        && (agy ? mayStartAgy() : accessFor(firstMsg).ok),
+    } } : {}),
     now: Date.now(),
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
     observability: {
       profile: controls.profile,
-      agent: capability.agentId,
+      agent: agy ? 'agy' : capability.agentId,
       source: 'im',
       stage: 'submit',
     },
@@ -1145,6 +1201,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   const { execution, cwdRealpath: cwd } = flow;
   activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
+  lastRunModelByScope.set(scope, modelSelection);
   const handle = execution.handle;
   const eventStream = forwardCommentary(
     execution.subscribe(), cotClient, execution.runId, sendOpts.replyTo, sendOpts.replyInThread,
@@ -1154,8 +1211,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } else {
     log.info('session', 'fresh', { cwd });
   }
+  let nativeId: string | undefined;
   const recordSession = (evt: AgentEvent): void => {
-    recordRunSessionEvent({
+    if (evt.type === 'system') nativeId = agy ? evt.sessionId : evt.threadId;
+    if (!agy && flow.imHandoff?.current() !== false) recordRunSessionEvent({
       scopeId: scope,
       sessions,
       sessionCatalog,
@@ -1163,7 +1222,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       policy: flow.policy,
       event: evt,
     });
-    if (evt.type === 'system' && evt.sessionId) {
+    if (evt.type === 'system' && evt.sessionId && !agy) {
       log.info('session', 'set', { sessionId: evt.sessionId });
     }
     // Ground truth for "which model is actually running": claude reports the
@@ -1220,6 +1279,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     : {};
 
+  const finishReply = async (state: RunState): Promise<void> => {
+    await sendFinalReply({ channel, chatId, scope, state, replyMode, sendOpts, cardRenderOptions });
+    if (nativeId && state.terminal === 'done' && state.finalText && !handle.interrupted) {
+      flow.imHandoff?.delivered(nativeId, state.finalText);
+    }
+  };
+
   // Typing stays visible for every reply mode, including COT/card: it is the
   // immediate acknowledgement on the exact triggering message, while process
   // cards may not appear until the first agent event or provider round trip.
@@ -1261,15 +1327,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         );
         await cotDone;
         try {
-          await sendFinalReply({
-            channel,
-            chatId,
-            scope,
-            state: finalAnswerOnlyState(finalState),
-            replyMode,
-            sendOpts,
-            cardRenderOptions,
-          });
+          await finishReply(finalAnswerOnlyState(finalState));
         } finally {
           await recovery.finish(finalState.terminal);
         }
@@ -1338,15 +1396,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
       if (controls.profileConfig.agentKind === 'codex') {
-        await sendFinalReply({
-          channel,
-          chatId,
-          scope,
-          state: finalReplyState(progress, filterForPrefs(latestState)),
-          replyMode,
-          sendOpts,
-          cardRenderOptions,
-        });
+        await finishReply(finalReplyState(progress, filterForPrefs(latestState)));
       }
     } else if (replyMode === 'markdown') {
       let latestState: RunState = initialState;
@@ -1401,15 +1451,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
       if (controls.profileConfig.agentKind === 'codex') {
-        await sendFinalReply({
-          channel,
-          chatId,
-          scope,
-          state: finalReplyState(progress, filterForPrefs(latestState)),
-          replyMode,
-          sendOpts,
-          cardRenderOptions,
-        });
+        await finishReply(finalReplyState(progress, filterForPrefs(latestState)));
       }
     } else {
       // text mode: drain the agent stream without sending anything during
@@ -1423,18 +1465,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async () => {},
       );
-      await sendFinalReply({
-        channel,
-        chatId,
-        scope,
-        state:
-          controls.profileConfig.agentKind === 'codex'
-            ? finalAnswerOnlyState(filterForPrefs(finalState))
-            : filterForPrefs(finalState),
-        replyMode,
-        sendOpts,
-        cardRenderOptions,
-      });
+      const filtered = filterForPrefs(finalState);
+      await finishReply(profile.agentKind === 'codex' ? finalAnswerOnlyState(filtered) : filtered);
     }
   } catch (err) {
     log.fail('stream', err);

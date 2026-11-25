@@ -1,0 +1,128 @@
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AgyAdapter, listAgyModels } from '../../src/agent/agy';
+import type { AgentEvent } from '../../src/agent/types';
+
+const dirs: string[] = [];
+afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
+
+describe('native Antigravity ACP', () => {
+  it('lists the three Gemini models without inference or automatic permissions', async () => {
+    const h = await fixture();
+    expect((await listAgyModels(h.binary)).map(m => m.model)).toEqual([
+      'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon',
+    ]);
+    const calls = await h.calls();
+    expect(calls[0]).toMatchObject({ argv: expect.not.arrayContaining(['--dangerously-skip-permissions']) });
+    expect(calls.map(c => c.method)).toEqual([undefined, 'initialize', 'session/new', 'session/close']);
+  });
+
+  it('resumes its own session, selects the exact model, and ignores hidden updates', async () => {
+    const h = await fixture();
+    const events = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+      reasoningEffort: 'high', prompt: 'current-scope text', sessionId: 'agy-previous', sandbox: 'danger-full-access' }));
+    expect(events).toEqual([
+      { type: 'system', sessionId: 'agy-previous', model: 'gemini-4-neon' },
+      { type: 'final_text', content: 'test reply' },
+      { type: 'done', sessionId: 'agy-previous', terminationReason: 'normal' },
+    ]);
+    const calls = await h.calls();
+    expect(calls[0]).toMatchObject({ argv: expect.arrayContaining(['acp', '--sandbox', '--dangerously-skip-permissions']) });
+    expect(calls).toContainEqual({ method: 'session/resume', params: {
+      sessionId: 'agy-previous', cwd: h.cwd, mcpServers: [],
+    } });
+    expect(calls).toContainEqual({ method: 'session/prompt', params: {
+      sessionId: 'agy-previous', prompt: [{ type: 'text', text: 'current-scope text' }],
+    } });
+  });
+
+  it('never prompts if the upstream substitutes a model or refuses to resume', async () => {
+    for (const [mode, id] of [['substitute', undefined], ['broken-session', 'agy-previous']] as const) {
+      const h = await fixture(mode);
+      const [result] = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+        prompt: 'must not be sent', sessionId: id, sandbox: 'danger-full-access' }));
+      expect(result).toMatchObject({ type: 'error' });
+      expect(JSON.stringify(result)).not.toContain('private diagnostic');
+      expect((await h.calls()).map(c => c.method)).not.toContain('session/prompt');
+    }
+  });
+
+  it('rejects a restricted run before starting the CLI', async () => {
+    const h = await fixture();
+    expect(() => h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'restricted', sandbox: 'workspace-write' })).toThrow();
+    expect(await h.calls()).toEqual([]);
+  });
+});
+
+async function collect(run: ReturnType<AgyAdapter['run']>): Promise<AgentEvent[]> {
+  const result: AgentEvent[] = [];
+  for await (const event of run.events) result.push(event);
+  expect(await run.waitForExit(2_000)).toBe(true);
+  return result;
+}
+
+async function fixture(fault?: string) {
+  const cwd = await mkdtemp(join(tmpdir(), 'bridge-acp-test-'));
+  dirs.push(cwd);
+  const log = join(cwd, 'calls.jsonl');
+  const binary = join(cwd, 'agy.cjs');
+  await writeFile(log, '');
+  await writeFile(binary, `#!/usr/bin/env node
+const { createInterface } = require('node:readline');
+const { appendFileSync } = require('node:fs');
+const fault = ${JSON.stringify(fault)};
+const log = ${JSON.stringify(log)};
+const capture = v => appendFileSync(log, JSON.stringify(v) + '\\n');
+capture({ argv: process.argv.slice(2) });
+const pick = (id, currentValue, values) => ({ id, type: 'select', currentValue, options: values.map(value => ({ value })) });
+let model = 'gemini-4-carbon';
+let thought = 'low';
+let mode = 'plan';
+const options = () => [
+  pick('model', model, ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gpt-only']),
+  pick('thought_level', thought, ['low', 'high']),
+  pick('mode', mode, ['default', 'plan']),
+];
+const emit = body => console.log(JSON.stringify({ jsonrpc: '2.0', ...body }));
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  capture({ method, params });
+  if (typeof id !== 'number') return;
+  let result = {};
+  if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } };
+  if (method === 'session/new') result = { sessionId: 'agy-new', configOptions: options() };
+  if (method === 'session/resume') {
+    if (fault === 'broken-session') return emit({ id, error: { code: -32603, message: 'private diagnostic' } });
+    result = { configOptions: options() };
+  }
+  if (method === 'session/set_config_option') {
+    switch (params.configId) {
+      case 'model': if (fault !== 'substitute') model = params.value; break;
+      case 'thought_level': thought = params.value; break;
+      case 'mode': mode = params.value; break;
+    }
+    result = { configOptions: options() };
+  }
+  if (method === 'session/prompt') {
+    const update = (sessionId, sessionUpdate, text) => emit({ method: 'session/update', params: {
+      sessionId, update: { sessionUpdate, content: { type: 'text', text } },
+    } });
+    update('another-session', 'agent_message_chunk', 'other group');
+    update(params.sessionId, 'agent_thought_chunk', 'private thought');
+    update(params.sessionId, 'agent_message_chunk', 'test ');
+    update(params.sessionId, 'agent_message_chunk', 'reply');
+    result = { stopReason: 'end_turn' };
+  }
+  emit({ id, result });
+});
+`);
+  await chmod(binary, 0o700);
+  return {
+    cwd, binary, agent: new AgyAdapter({ binary }),
+    calls: async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean)
+      .map(line => JSON.parse(line) as { method?: string; params?: unknown }),
+  };
+}

@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
+import { allowsAgy, isAgyModel, listAgyModels } from '../agent/agy';
 import { claudeCapability, codexCapability } from '../agent/capability';
-import { appendLocalProviderModels } from '../agent/codex/model-catalog';
 import {
   DEFAULT_MODEL,
   chatServiceTier,
@@ -263,7 +263,7 @@ async function handleTask(args: string, ctx: CommandContext): Promise<void> {
 const SPEED_COMMAND_PREFIX = /^\/(fast|ultra\s*fast)(?=\s|$)/i;
 
 export function keepsPendingMessages(command: string): boolean {
-  return SPEED_COMMAND_PREFIX.test(command) || /^\/usage(?=\s|$)/.test(command);
+  return SPEED_COMMAND_PREFIX.test(command) || /^\/(usage|model)(?=\s|$)/.test(command);
 }
 
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
@@ -387,10 +387,8 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
 
   const wasRunning = ctx.activeRuns.interrupt(ctx.scope);
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
-    ctx.sessionCatalog.archiveActive({
-      ...ctx.sessionCatalogIdentity,
-      now: Date.now(),
-    });
+    if (ctx.sessionCatalogIdentity.agentId === 'codex') ctx.sessionCatalog.resetImPair(ctx.sessionCatalogIdentity);
+    else ctx.sessionCatalog.archiveActive(ctx.sessionCatalogIdentity);
   }
   ctx.sessions.clear(ctx.scope);
   await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
@@ -588,6 +586,10 @@ function listScopedWorkspaces(ctx: CommandContext): Record<string, string> {
 }
 
 async function handleResume(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.preferences.chatAgyModels?.[ctx.msg.chatId]) {
+    await reply(ctx, 'AGY 会自动接续当前会话。要选择 Codex 历史，请先切回 Codex。');
+    return;
+  }
   const parts = args.trim().split(/\s+/).filter(Boolean);
   const sub = parts[0] ?? '';
   const rest = parts.slice(1).join(' ').trim();
@@ -664,6 +666,10 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
 }
 
 async function applyResume(sessionId: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.preferences.chatAgyModels?.[ctx.msg.chatId]) {
+    await reply(ctx, 'AGY 会自动接续当前会话。要选择 Codex 历史，请先切回 Codex。');
+    return;
+  }
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     const entry = ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity);
     const resolved = consumeResumeCandidate(sessionId, ctx.sessionCatalogIdentity);
@@ -726,6 +732,7 @@ function issueResumeCandidate(
   identity: SessionCatalogIdentity,
   target: { sessionId: string } | { threadId: string },
 ): string {
+  if (identity.agentId === 'agy') throw new Error('AGY history cannot be selected by /resume');
   pruneResumeCandidates();
   let nonce = randomUUID().slice(0, 12);
   while (resumeCandidates.has(nonce)) nonce = randomUUID().slice(0, 12);
@@ -867,17 +874,18 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
   const cwd = effectiveWorkspaceCwd(ctx);
   const sess = ctx.sessions.getRaw(ctx.scope);
   const isCodex = ctx.controls.profileConfig.agentKind === 'codex';
+  const agy = isCodex && ctx.controls.profileConfig.preferences.chatAgyModels?.[ctx.msg.chatId];
   const catalogEntry =
     isCodex && ctx.sessionCatalog && ctx.sessionCatalogIdentity
-      ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
+      ? ctx.sessionCatalog.activeFor(agy ? { ...ctx.sessionCatalogIdentity, agentId: 'agy' } : ctx.sessionCatalogIdentity)
       : undefined;
   const card = statusCard({
     profileName: ctx.controls.profile,
     cwd,
-    sessionId: isCodex ? catalogEntry?.threadId : sess?.sessionId,
+    sessionId: agy ? catalogEntry?.sessionId : isCodex ? catalogEntry?.threadId : sess?.sessionId,
     emptySessionText: isCodex ? '(未建立)' : undefined,
     sessionStale: !isCodex && Boolean(cwd && sess && sess.cwd !== cwd),
-    agentName: ctx.agent.displayName,
+    agentName: agy ? 'Antigravity (AGY)' : ctx.agent.displayName,
     runtimeAccess: runtimeAccessStatus(ctx.controls.profileConfig),
     larkCliStatus: await larkCliStatus(ctx),
     activeRun: Boolean(ctx.activeRuns.get(ctx.scope)),
@@ -1019,6 +1027,10 @@ async function handleUsage(args: string, ctx: CommandContext): Promise<void> {
     codex ? readCodexQuota(codex, cwd, paths.profileDir) : Promise.resolve([]),
     readAgyQuota(),
   ]);
+  if (!canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok) {
+    await reply(ctx, '管理员权限已变更，未显示额度。');
+    return;
+  }
   const display = (result: typeof results[number]) => result.status === 'fulfilled'
     ? formatQuotaRows(result.value) : '查询失败，当前额度未知。';
   await reply(ctx, `**Codex（ChatGPT）**\n${display(results[0]!)}\n\n**AGY（Antigravity）**\n${display(results[1]!)}`);
@@ -1056,6 +1068,9 @@ export function parseModelRouteArgs(args: string, catalog: AgentModelCatalog): P
   if (!model) return { action: 'error', message: `未知模型「${name}」。发送 \`/model\` 查看可选模型。` };
   const explicitProvider = tokens.length === 3 || (second !== undefined && catalog.providers.includes(second));
   const modelProvider = explicitProvider ? second! : model.modelProvider;
+  if ((model.modelProvider === 'agy') !== (modelProvider === 'agy')) {
+    return { action: 'error', message: 'Gemini 只走原生 AGY，不能改用 Codex provider。' };
+  }
   if (!catalog.providers.includes(modelProvider)) {
     return { action: 'error', message: `未配置 provider「${modelProvider}」，未修改当前模型。` };
   }
@@ -1092,8 +1107,8 @@ async function loadModelCatalog(ctx: CommandContext): Promise<AgentModelCatalog>
         efforts, defaultEffort: metadata.default_reasoning_level, modelCatalog: path });
     }
   }
-  await appendLocalProviderModels(catalog, home);
-  return catalog;
+  return { ...catalog, models: catalog.models.filter(model => !isAgyModel(model.model) && model.modelProvider !== 'agy'),
+    providers: catalog.providers.filter(provider => provider !== 'agy') };
 }
 
 function describeModelRoute(ctx: CommandContext, route: ModelRoute | undefined): string {
@@ -1114,24 +1129,45 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, '此模型选择命令仅适用于 Codex；当前 agent 请使用 `/config`。');
     return;
   }
-  let catalog: AgentModelCatalog = { models: [], providers: [] };
-  if (args.trim().toLowerCase() !== 'default') {
-    try {
-      catalog = await loadModelCatalog(ctx);
-    } catch {
-      await reply(ctx, '❌ 暂时无法读取 Codex 模型目录，请稍后重试；当前模型未改变。');
-      return;
-    }
+  const requested = args.trim().split(/\s+/)[0] ?? '';
+  const show = !requested;
+  const gemini = isAgyModel(requested);
+  const canUseAgy = allowsAgy(ctx.controls.profileConfig);
+  if (gemini && !canUseAgy) {
+    await reply(ctx, '原生 AGY 仅在全权限 Codex profile 中启用，当前模型未改变。');
+    return;
   }
-  // Discovery is asynchronous; use the latest live preferences before saving.
+
+  let catalog: AgentModelCatalog = { models: [], providers: [] };
+  const unavailable: string[] = [];
+  const [codex, agy] = await Promise.allSettled([
+    show || (!gemini && args.trim().toLowerCase() !== 'default') ? loadModelCatalog(ctx) : Promise.resolve(undefined),
+    canUseAgy && (show || gemini) ? listAgyModels() : Promise.resolve(undefined),
+  ]);
+  if (codex.status === 'fulfilled' && codex.value) catalog = codex.value;
+  if (codex.status === 'rejected') unavailable.push('Codex');
+  if (agy.status === 'fulfilled' && agy.value?.length) {
+    catalog.models.push(...agy.value);
+    catalog.providers.push('agy');
+  } else if (canUseAgy && (show || gemini)) unavailable.push('AGY');
+  if (!show && unavailable.length) {
+    await reply(ctx, `暂时无法读取 ${unavailable.join('、')} 模型目录，当前模型未改变。`);
+    return;
+  }
+
   const preferences = ctx.controls.profileConfig.preferences;
-  const overrides = preferences.chatModelOverrides ?? {};
+  const currentAgy = preferences.chatAgyModels?.[chatId];
   const parsed = parseModelRouteArgs(args, catalog);
 
   if (parsed.action === 'show') {
     const choices = catalog.models.map((model) =>
-      `- \`${model.model}\`：${model.efforts.join(' / ')}（默认 ${model.defaultEffort}）`);
-    await reply(ctx, `${describeModelRoute(ctx, overrides[chatId])}\n速度：${speedLabel(chatServiceTier(preferences, chatId))}\n\n可选模型与思考程度：\n${choices.join('\n')}\n\n${MODEL_USAGE}`);
+      `- \`${model.model}\`${model.modelProvider === 'agy' ? '（AGY）' : ''}：${model.efforts.join(' / ')}（默认 ${model.defaultEffort}）`);
+    const current = currentAgy
+      ? describeModelRoute(ctx, { ...currentAgy, modelProvider: 'agy' })
+      : describeModelRoute(ctx, preferences.chatModelOverrides?.[chatId]);
+    const speed = currentAgy ? '不适用（AGY）' : speedLabel(chatServiceTier(preferences, chatId));
+    const note = unavailable.length ? `\n暂时无法读取 ${unavailable.join('、')} 模型目录。\n` : '';
+    await reply(ctx, `${current}\n速度：${speed}\n\n可选模型与思考程度：\n${choices.join('\n')}${note}\n\n${MODEL_USAGE}`);
     return;
   }
   if (parsed.action === 'error') {
@@ -1143,6 +1179,14 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   let speedReset = false;
   const saved = await configOps.updateChatRoutingPreferences(ctx.controls, (profile) => {
     if (profile.agentKind !== 'codex' || !canRunAdminCommand(profile, ctx.controls, ctx.msg.senderId).ok) return;
+    const nextAgy = { ...profile.preferences.chatAgyModels };
+    const hadAgy = Object.hasOwn(nextAgy, chatId);
+    if (route?.modelProvider === 'agy') {
+      if (!allowsAgy(profile) || !isAgyModel(route.model) || !route.reasoningEffort) return;
+      nextAgy[chatId] = { model: route.model, reasoningEffort: route.reasoningEffort };
+      return { chatAgyModels: nextAgy };
+    }
+    delete nextAgy[chatId];
     const nextOverrides = { ...profile.preferences.chatModelOverrides };
     const previous = nextOverrides[chatId];
     if (route) nextOverrides[chatId] = { ...route, model: route.model!, modelProvider: route.modelProvider! };
@@ -1154,6 +1198,7 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
     ));
     return {
       chatModelOverrides: nextOverrides,
+      ...(hadAgy ? { chatAgyModels: nextAgy } : {}),
       ...(speedReset ? { chatServiceTiers: { ...profile.preferences.chatServiceTiers, [chatId]: 'default' } } : {}),
     };
   });
@@ -1170,10 +1215,14 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
     reasoningEffort: route?.reasoningEffort,
   });
   if (!route) {
-    await reply(ctx, `✅ 已恢复账号默认模型,下一条消息生效。${speedNote}`);
+    await reply(ctx, `✅ 已切回 Codex，下一条消息使用账号默认模型。${speedNote}`);
     return;
   }
   const effort = route.reasoningEffort ? ` · ${route.reasoningEffort}` : '';
+  if (route.modelProvider === 'agy') {
+    await reply(ctx, `已选 \`${route.model}\`（原生 AGY${effort}）。下一条消息由 AGY 处理，只接续当前群或话题的对话文本，不带附件。选 GPT 或发 \`/model default\` 切回 Codex。`);
+    return;
+  }
   await reply(
     ctx,
     `✅ 本对话模型已切换为 \`${route.model}\`(${route.modelProvider}${effort}),下一条消息生效。${speedNote}\n要恢复账号默认发 \`/model default\`。`,
@@ -1192,6 +1241,10 @@ async function handleSpeed(mode: CodexSpeed, args: string, ctx: CommandContext):
     return;
   }
   const chatId = ctx.msg.chatId;
+  if (profile.preferences.chatAgyModels?.[chatId]) {
+    await reply(ctx, 'AGY 不支持 Codex 加速。切回 Codex 后可再设置。');
+    return;
+  }
   const cwd = effectiveWorkspaceCwd(ctx) ?? process.cwd();
   let route: ModelRoute = {};
   let allowedTier: CodexServiceTier | undefined;
@@ -1222,7 +1275,8 @@ async function handleSpeed(mode: CodexSpeed, args: string, ctx: CommandContext):
 
   let nextTier: CodexServiceTier | undefined;
   const saved = await configOps.updateChatRoutingPreferences(ctx.controls, (current) => {
-    if (current.agentKind !== 'codex' || !canRunAdminCommand(current, ctx.controls, ctx.msg.senderId).ok) return;
+    if (current.agentKind !== 'codex' || current.preferences.chatAgyModels?.[chatId]
+      || !canRunAdminCommand(current, ctx.controls, ctx.msg.senderId).ok) return;
     if (serviceTierMode(chatServiceTier(current.preferences, chatId)) === mode) nextTier = 'default';
     else if (allowedTier && (ctx.workspaces.cwdFor(ctx.scope) ?? current.workspaces.default ?? process.cwd()) === cwd
       && JSON.stringify(current.codex) === JSON.stringify(profile.codex)

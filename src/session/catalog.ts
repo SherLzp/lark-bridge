@@ -4,8 +4,9 @@ import { dirname } from 'node:path';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import type { AgentCapabilityId } from '../agent/capability';
+import { readImHandoffState, type ImHandoffState } from './im-handoff';
 
-export type CatalogAgentId = AgentCapabilityId;
+export type CatalogAgentId = AgentCapabilityId | 'agy';
 export type SessionCatalogStatus = 'active' | 'archived';
 
 export interface SessionCatalogIdentity {
@@ -22,6 +23,7 @@ export interface SessionCatalogEntry extends SessionCatalogIdentity {
   sessionId?: string;
   threadId?: string;
   lastSummary?: string;
+  imHandoff?: ImHandoffState;
 }
 
 export interface UpsertSessionCatalogInput extends SessionCatalogIdentity {
@@ -29,6 +31,7 @@ export interface UpsertSessionCatalogInput extends SessionCatalogIdentity {
   sessionId?: string;
   threadId?: string;
   lastSummary?: string;
+  imHandoff?: ImHandoffState;
 }
 
 export interface ArchiveSessionCatalogInput extends SessionCatalogIdentity {
@@ -58,6 +61,7 @@ export function sessionCatalogKey(input: SessionCatalogIdentity): string {
 
 export class SessionCatalog {
   private data = new Map<string, SessionCatalogEntry>();
+  private readonly generations = new Map<string, number>();
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
 
@@ -102,6 +106,9 @@ export class SessionCatalog {
   upsertActive(input: UpsertSessionCatalogInput): SessionCatalogEntry {
     assertAgentIdentity(input);
     const key = sessionCatalogKey(input);
+    const previous = this.data.get(key);
+    const imHandoff = input.imHandoff ?? (previous?.status === 'active'
+      && previous.sessionId === input.sessionId && previous.threadId === input.threadId ? previous.imHandoff : undefined);
     const entry: SessionCatalogEntry = {
       key,
       scopeId: input.scopeId,
@@ -113,6 +120,7 @@ export class SessionCatalog {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.lastSummary ? { lastSummary: input.lastSummary } : {}),
+      ...(imHandoff ? { imHandoff } : {}),
     };
     this.data.set(key, entry);
     this.schedulePersist();
@@ -123,13 +131,24 @@ export class SessionCatalog {
     const key = sessionCatalogKey(input);
     const entry = this.data.get(key);
     if (!entry || entry.status !== 'active') return false;
+    const { imHandoff: _handoff, ...binding } = entry;
     this.data.set(key, {
-      ...entry,
+      ...binding,
       status: 'archived',
       updatedAt: input.now ?? Date.now(),
     });
     this.schedulePersist();
     return true;
+  }
+
+  generationFor(scopeId: string): number {
+    return this.generations.get(scopeId) ?? 0;
+  }
+
+  resetImPair(identity: SessionCatalogIdentity): void {
+    this.generations.set(identity.scopeId, this.generationFor(identity.scopeId) + 1);
+    this.archiveActive(identity);
+    this.archiveActive({ ...identity, agentId: 'agy' });
   }
 
   entries(): SessionCatalogEntry[] {
@@ -214,7 +233,7 @@ function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {
   if (
     typeof raw.key !== 'string' ||
     typeof raw.scopeId !== 'string' ||
-    (raw.agentId !== 'claude' && raw.agentId !== 'codex') ||
+    (raw.agentId !== 'claude' && raw.agentId !== 'codex' && raw.agentId !== 'agy') ||
     typeof raw.cwdRealpath !== 'string' ||
     typeof raw.policyFingerprint !== 'string' ||
     (raw.status !== 'active' && raw.status !== 'archived') ||
@@ -222,6 +241,7 @@ function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {
   ) {
     return undefined;
   }
+  const imHandoff = readImHandoffState(raw.imHandoff);
   return {
     key: raw.key,
     scopeId: raw.scopeId,
@@ -233,6 +253,7 @@ function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {
     ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
     ...(typeof raw.threadId === 'string' ? { threadId: raw.threadId } : {}),
     ...(typeof raw.lastSummary === 'string' ? { lastSummary: raw.lastSummary } : {}),
+    ...(imHandoff ? { imHandoff } : {}),
   };
 }
 
@@ -247,14 +268,14 @@ function matchesIdentity(entry: SessionCatalogEntry, input: SessionCatalogIdenti
 }
 
 function isValidAgentEntry(entry: SessionCatalogEntry): boolean {
-  if (entry.agentId === 'claude') return Boolean(entry.sessionId) && !entry.threadId;
+  if (entry.agentId !== 'codex') return Boolean(entry.sessionId) && !entry.threadId;
   return Boolean(entry.threadId) && !entry.sessionId;
 }
 
 function assertAgentIdentity(input: UpsertSessionCatalogInput): void {
-  if (input.agentId === 'claude') {
+  if (input.agentId !== 'codex') {
     if (!input.sessionId || input.threadId) {
-      throw new Error('Claude catalog entries require sessionId and must not include threadId');
+      throw new Error(`${input.agentId === 'claude' ? 'Claude' : 'AGY'} catalog entries require sessionId and must not include threadId`);
     }
     return;
   }
