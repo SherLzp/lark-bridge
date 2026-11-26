@@ -9,6 +9,8 @@ export type AgentEvent =
   | { type: 'system'; sessionId?: string; threadId?: string; cwd?: string; model?: string }
   | { type: 'text'; delta: string; progressId?: string; delivered?: boolean }
   | { type: 'progress'; delta: string }
+  /** A short public heading for the process panel, never an IM reply. */
+  | { type: 'activity'; title: string; source: 'agent' | 'tool' }
   | { type: 'final_text'; content: string }
   | { type: 'thinking'; delta: string; blockId?: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }

@@ -1,10 +1,12 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgyAdapter, listAgyModels } from '../../src/agent/agy';
 import type { AgentEvent } from '../../src/agent/types';
 import { forwardCommentary } from '../../src/bot/commentary';
+import { consumeCotEvents, CotPublisher } from '../../src/bot/cot';
 
 const dirs: string[] = [];
 const progressServer = {
@@ -49,7 +51,7 @@ describe('native Antigravity ACP', () => {
     });
     expect(calls).toContainEqual({ method: 'session/prompt', params: {
       sessionId: 'agy-previous', prompt: [
-        { type: 'text', text: expect.stringContaining('report_progress') },
+        { type: 'text', text: expect.stringMatching(/report_activity[\s\S]+report_progress/) },
         { type: 'text', text: 'current-scope text' },
       ],
     } });
@@ -83,6 +85,10 @@ describe('native Antigravity ACP', () => {
       await drain;
       expect(events.filter(e => e.type === 'final_text')).toEqual([{ type: 'final_text', content: 'test reply' }]);
       expect(events.filter(e => e.type === 'tool_use')).toHaveLength(1);
+      expect(events.filter(e => e.type === 'activity')).toEqual([
+        { type: 'activity', title: 'Checking date records', source: 'agent' },
+        { type: 'activity', title: 'Verifying the replacement record', source: 'agent' },
+      ]);
       expect(JSON.stringify(events)).not.toMatch(/private|another group|fourth milestone/);
       const calls = await h.calls();
       expect(calls.find(call => call.method === 'session/new')?.params).toMatchObject({
@@ -95,19 +101,39 @@ describe('native Antigravity ACP', () => {
   });
 
   // Billed native inference, with isolated input files and a synthetic Lark sink.
-  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('sends a written checkpoint from native AGY before the final answer', async () => {
+  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('shows native AGY headings and a separate chat milestone during multi-stage work', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'bridge-acp-milestone-'));
     dirs.push(cwd);
     await writeFile(join(cwd, 'plan.txt'), 'Opening count: 36\n');
     await writeFile(join(cwd, 'ledger.txt'), 'Opening count: 34\n');
     await writeFile(join(cwd, 'correction.txt'), 'Confirmed final count: 35\n');
-    const run = new AgyAdapter().run({ runId: 'native-milestone', cwd, model: 'gemini-4-carbon',
+    const run = new AgyAdapter().run({ runId: 'native-milestone', cwd, model: 'gemini-4-neon',
       reasoningEffort: 'low', sandbox: 'danger-full-access', stopGraceMs: 0,
-      prompt: 'Isolated read-only test. Read plan.txt and ledger.txt first. When you find the mismatch, use '
-        + 'report_progress to give me a brief update stating both counts before opening correction.txt. '
-        + 'Then read correction.txt and reply with only the confirmed final count. Read only those three files.' });
+      prompt: 'Read plan.txt and ledger.txt separately to reconcile the opening counts. Let me know what differs '
+        + 'before checking correction.txt. Then reply with only the confirmed final count. '
+        + 'Use only those three scratch files and do not change anything.' });
     const replies: string[] = [];
     const order: string[] = [];
+    const headings: string[] = [];
+    const panelEvents = new Readable({ objectMode: true, read() {} });
+    const panel = new CotPublisher({ runId: run.runId, chatId: 'oc_synthetic', originMessageId: 'om_synthetic',
+      scope: 'oc_synthetic:omt_synthetic', inputPreview: 'Reconcile the sample counts', client: {
+        async create() { return { cot_id: 'cot_test', message_id: 'om_test_panel' }; },
+        async update(_ref, events) {
+          for (const event of events) {
+            if (event.event_type !== 'TEXT_MESSAGE_CONTENT') continue;
+            const { messageId, delta } = JSON.parse(event.content);
+            if (messageId.startsWith('activity-agent-')) {
+              headings.push(delta.trim());
+              order.push('heading');
+            }
+          }
+        },
+        async complete() {},
+        async announceContinuation() {},
+      } });
+    await panel.start();
+    const render = consumeCotEvents(panelEvents, panel, { detail: 'brief', showTools: false });
     const deadline = setTimeout(() => void run.stop(), 100_000);
     try {
       const sink = { async request(path: string, init?: RequestInit) {
@@ -119,6 +145,7 @@ describe('native Antigravity ACP', () => {
         return { message_id: 'om_synthetic_receipt' };
       } };
       for await (const evt of forwardCommentary(run.events, sink, run.runId, 'om_synthetic', true)) {
+        panelEvents.push(evt);
         if (evt.type === 'final_text') {
           expect(evt.content.trim()).toBe('35');
           order.push('final');
@@ -128,9 +155,14 @@ describe('native Antigravity ACP', () => {
       expect(replies).toHaveLength(1);
       expect(replies[0]).toContain('36');
       expect(replies[0]).toContain('34');
-      expect(order).toEqual(['commentary', 'final']);
+      expect(headings.length).toBeGreaterThan(0);
+      expect(order.indexOf('heading')).toBeLessThan(order.indexOf('final'));
+      expect(order.indexOf('commentary')).toBeLessThan(order.indexOf('final'));
+      expect(headings.every(heading => !replies.some(reply => heading.includes(reply)))).toBe(true);
     } finally {
       clearTimeout(deadline);
+      panelEvents.push(null);
+      await render;
       await run.stop();
     }
   }, 105_000);
@@ -164,13 +196,14 @@ describe('native Antigravity ACP', () => {
     })();
     try {
       // The ACP prompt stays open until the test explicitly completes or cancels it.
-      await vi.waitFor(() => expect(events).toHaveLength(7), { timeout: 2_000 });
+      await vi.waitFor(() => expect(events).toHaveLength(6), { timeout: 2_000 });
       const toolEvents = events.filter(event => event.type === 'tool_use' || event.type === 'tool_result');
       const [read, , other] = toolEvents;
       expect(events.filter(event => event.type === 'progress')).toEqual([
         { type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' },
-        { type: 'progress', delta: 'AGY 正在执行任务步骤。' },
-        { type: 'progress', delta: '已收到步骤结果，AGY 继续处理。' },
+      ]);
+      expect(events.filter(event => event.type === 'activity')).toEqual([
+        { type: 'activity', title: '读取文件', source: 'tool' },
       ]);
       expect(read).toMatchObject({ type: 'tool_use', name: '读取文件', input: undefined });
       expect(other).toMatchObject({ type: 'tool_use', name: 'Antigravity 工具', input: undefined });
@@ -187,7 +220,7 @@ describe('native Antigravity ACP', () => {
       if (ending === 'complete') await h.finishPrompt();
       else await run.stop();
       await drain;
-      expect(events.slice(7)).toEqual(ending === 'complete' ? [
+      expect(events.slice(6)).toEqual(ending === 'complete' ? [
         { type: 'system', sessionId: 'agy-new', model: 'gemini-4-neon' },
         { type: 'final_text', content: 'test reply' },
         { type: 'done', sessionId: 'agy-new', terminationReason: 'normal' },
@@ -371,6 +404,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     text(params.sessionId, 'agent_message_chunk', 'reply');
     result = { stopReason: 'end_turn' };
     if (fault === 'progress' || fault === 'commentary') {
+      const activity = (sessionId, toolCallId, title, status = 'completed') => {
+        const event = { toolCallId, name: 'mcp_lark-bridge-progress_report_activity', kind: 'other',
+          title: 'private native title', rawInput: { title, toolSummary: 'private summary' } };
+        update(sessionId, { ...event, status: 'in_progress', sessionUpdate: 'tool_call' });
+        update(sessionId, { ...event, status, sessionUpdate: 'tool_call_update' });
+      };
+      if (fault === 'commentary') {
+        activity('other-session', 'wrong-activity-scope', 'another group');
+        activity(params.sessionId, 'failed-activity', 'private failed activity', 'failed');
+        activity(params.sessionId, 'oversized-activity', 'private '.repeat(24));
+        activity(params.sessionId, 'early-activity', 'Checking date records');
+        activity(params.sessionId, 'duplicate-activity', ' Checking date records ');
+      }
       const read = { sessionUpdate: 'tool_call', toolCallId: 'private-id', kind: 'read',
         status: 'in_progress', title: 'private title', rawInput: { path: 'private path' } };
       const completed = { sessionUpdate: 'tool_call_update', toolCallId: read.toolCallId, status: 'completed',
@@ -384,6 +430,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (fault === 'progress') {
         update(params.sessionId, { ...read, toolCallId: 'tool-2', kind: 'private kind', status: 'failed' });
       } else {
+        activity(params.sessionId, 'second-activity', 'Verifying the replacement record');
         const name = 'mcp_lark-bridge-progress_report_progress';
         const report = (sessionId, toolCallId, message, status = 'completed') => {
           const event = { toolCallId, name, kind: 'other', title: 'private title',

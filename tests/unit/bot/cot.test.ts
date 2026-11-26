@@ -70,24 +70,40 @@ describe('COT event mapping', () => {
     expect(client.events.some(e=>e.event_type.startsWith('TOOL_CALL'))).toBe(false);
   });
 
-  it('shows public AGY progress without turning on hidden tool details', async () => {
+  it('publishes separate activity headings while the run is open and tool details are hidden', async () => {
+    vi.useFakeTimers();
     const client = new FakeCotClient();
     const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
       runId: 'agy-public-progress', scope: 'oc_chat', inputPreview: 'run' });
+    let resolve!: () => void;
+    const hold = new Promise<void>(release => { resolve = release; });
+    async function* stream(): AsyncIterable<AgentEvent> {
+      yield { type: 'progress', delta: 'AGY 会话已就绪。' };
+      yield { type: 'activity', title: '核对两份账目', source: 'agent' };
+      yield { type: 'tool_use', id: 'a', name: 'Read', input: { file_path: 'private-path' } };
+      yield { type: 'tool_result', id: 'a', output: 'private-output', isError: false };
+      yield { type: 'text', delta: '两份账目的日期不一致。\n\n', progressId: 'milestone-1' };
+      yield { type: 'activity', title: '核验更正记录', source: 'agent' };
+      await hold;
+      yield { type: 'final_text', content: 'separate final answer' };
+      yield { type: 'done', terminationReason: 'normal' };
+    }
     await publisher.start();
-    await consumeCotEvents(iterate([
-      { type: 'progress', delta: 'AGY 正在执行任务步骤。' },
-      { type: 'tool_use', id: 'a', name: 'Read', input: { file_path: 'private-path' } },
-      { type: 'tool_result', id: 'a', output: 'private-output', isError: false },
-      { type: 'progress', delta: '已收到步骤结果，AGY 继续处理。' },
-      { type: 'final_text', content: 'separate final answer' },
-      { type: 'done', terminationReason: 'normal' },
-    ]), publisher, { detail: 'detailed', showTools: false });
-    const deltas = client.events.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT')
-      .map(e => JSON.parse(e.content).delta).join('');
-    expect(deltas).toContain('AGY 正在执行任务步骤。');
-    expect(deltas).toContain('已收到步骤结果，AGY 继续处理。');
-    expect(client.events.some(e => e.event_type.startsWith('TOOL_CALL'))).toBe(false);
+    const task = consumeCotEvents(stream(), publisher, { detail: 'brief', showTools: false });
+    try {
+      await vi.advanceTimersByTimeAsync(601);
+      const contents = client.events.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT').map(e => JSON.parse(e.content));
+      expect(contents.map(e => e.delta.trim())).toEqual([
+        'AGY 会话已就绪。', '**核对两份账目**', '两份账目的日期不一致。', '**核验更正记录**',
+      ]);
+      expect(new Set(contents.map(e => e.messageId)).size).toBe(4);
+      expect(client.completed).toEqual([]);
+      expect(client.events.some(e => e.event_type.startsWith('TOOL_CALL'))).toBe(false);
+    } finally {
+      resolve();
+      await task;
+      vi.useRealTimers();
+    }
     expect(JSON.stringify(client.events)).not.toMatch(/private-path|private-output|separate final answer/);
   });
 

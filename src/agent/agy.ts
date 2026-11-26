@@ -16,8 +16,14 @@ const TURN_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_PROGRESS_TOOLS = 128;
 const PROGRESS_SERVER = 'lark-bridge-progress';
 const PROGRESS_TOOL = `mcp_${PROGRESS_SERVER}_report_progress`;
+const ACTIVITY_TOOL = `mcp_${PROGRESS_SERVER}_report_activity`;
 const MAX_MILESTONES = 3;
-const PROGRESS_INSTRUCTION = '需要在任务结束前告诉用户关键进展时，调用 report_progress，用对方的语言写一两句，Bridge 会回复到原会话。'
+const MAX_ACTIVITY_TITLES = 12;
+const MAX_TOOL_TITLES = 8;
+const PROGRESS_INSTRUCTION = '飞书过程面板用 report_activity 显示当前在做什么，只发简短的动作标题，例如“对照两份台账”或“核验修复结果”。'
+  + '多阶段任务确定第一项实际工作后，在开始第一批工具操作前报首个标题；转入不同阶段时再报，不等最终答案，也不逐工具播报。短任务无需加标题。'
+  + '用户补充后，仅在实际工作方向改变时更新标题。标题只进面板，不是群消息；不要用“处理中”代替具体动作。'
+  + '\n需要在任务结束前告诉用户关键进展时，调用 report_progress，用对方的语言写一两句，Bridge 会回复到原会话。'
   + '只在有改变后续方向的发现、完成有意义的阶段、或遇到需要用户知道或决定的阻塞时发。短任务、例行工具动作、重复信息不发。'
   + '发送前按工作区的文案要求复核实际文字。只写适合发回当前会话的内容，不发思考原文、命令参数、工具输出、私密信息或最终答案。'
   + '发完继续做已获授权的工作，最终答案仍用正常回复。';
@@ -29,21 +35,30 @@ function mcpScript(name: string): string {
   return fileURLToPath(new URL(`${root}/bin/${name}`, import.meta.url));
 }
 
-function milestoneText(raw: unknown): string | null {
-  const message = rpcObject(raw).message;
-  if (typeof message !== 'string' || message.length > 400) return null;
+function publicLine(message: unknown, limit: number): string | undefined {
+  if (typeof message !== 'string' || message.length > limit) return;
   const text = message.trim();
-  return text && !/[\u0000-\u001f\u007f-\u009f]/u.test(text) ? text : null;
+  if (text && !/[\u0000-\u001f\u007f-\u009f]/u.test(text)) return text;
 }
 
-function progressToolName(kind: unknown): string {
+function progressToolName(kind: unknown): string | undefined {
   switch (kind) {
     case 'read': return '读取文件';
     case 'edit': return '编辑文件';
+    case 'move': return '移动文件';
+    case 'delete': return '删除内容';
     case 'execute': return '执行命令';
     case 'search': return '搜索';
     case 'fetch': return '读取外部内容';
-    default: return 'Antigravity 工具';
+  }
+}
+
+type AgyPublication = { name: typeof PROGRESS_TOOL | typeof ACTIVITY_TOOL; text?: string };
+function publicTool(update: RpcObject): AgyPublication | undefined {
+  if (update.name === PROGRESS_TOOL || update.name === ACTIVITY_TOOL) {
+    const input = rpcObject(update.rawInput);
+    return { name: update.name, text: update.name === ACTIVITY_TOOL
+      ? publicLine(input.title, 80) : publicLine(input.message, 400) };
   }
 }
 
@@ -173,11 +188,14 @@ export class AgyAdapter implements AgentAdapter {
     let followUp: { prompt: string; allowed: () => boolean; settle: (sent: boolean) => void } | undefined;
     let answer = '';
     let stage = '启动';
-    let reportedToolResult = false;
+    let authoredActivity = false;
+    let lastToolActivity: string | undefined;
+    let toolActivityCount = 0;
     const events = new Readable({ objectMode: true, read() {} });
     const publish = (event: AgentEvent) => events.push(event);
-    const tools = new Map<string, { id?: string; finished: boolean; milestone?: string | null }>();
+    const tools = new Map<string, { id?: string; finished: boolean; publication?: AgyPublication }>();
     const milestones = new Set<string>();
+    const activityTitles = new Set<string>();
     const settleFollowUp = (sent: boolean): void => {
       const request = followUp;
       followUp = undefined;
@@ -208,17 +226,23 @@ export class AgyAdapter implements AgentAdapter {
         }
         let tool = tools.get(callId);
         if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
-          const isMilestone = update.name === PROGRESS_TOOL;
+          const publication = publicTool(update);
           tool = {
-            id: !isMilestone && toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined,
+            id: !publication && toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined,
             finished: false,
-            milestone: isMilestone ? milestoneText(update.rawInput) : undefined,
+            publication,
           };
           tools.set(callId, tool);
-          // Only the category and status belong on the shared chat's progress card.
           if (tool.id) {
-            if (toolSequence === 1) publish({ type: 'progress', delta: 'AGY 正在执行任务步骤。' });
-            publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
+            // Until AGY supplies a heading, show observed changes of tool category,
+            // not guessed business progress or native commands, paths and titles.
+            const category = progressToolName(update.kind);
+            if (!authoredActivity && category && category !== lastToolActivity && toolActivityCount < MAX_TOOL_TITLES) {
+              lastToolActivity = category;
+              toolActivityCount++;
+              publish({ type: 'activity', title: category, source: 'tool' });
+            }
+            publish({ type: 'tool_use', id: tool.id, name: category ?? 'Antigravity 工具', input: undefined });
           }
         }
         if (!tool) {
@@ -228,25 +252,26 @@ export class AgyAdapter implements AgentAdapter {
         if (tool.finished || !finished) return;
         tool.finished = true;
         const failed = update.status === 'failed';
-        if (tool.milestone !== undefined) {
-          // ACP has no commentary phase. Only this exact, completed MCP call
-          // can produce a separate reply; other text and tool payloads cannot.
-          if (!failed && tool.milestone && milestones.size < MAX_MILESTONES
-            && (update.name === undefined || update.name === PROGRESS_TOOL)) {
-            const key = tool.milestone.replace(/\s+/gu, ' ');
-            if (!milestones.has(key)) {
-              milestones.add(key);
-              publish({ type: 'text', delta: `${tool.milestone}\n\n`, progressId: `agy-milestone-${milestones.size}` });
+        if (tool.publication) {
+          const { name, text } = tool.publication;
+          // Only successfully completed, explicit public-output tools can
+          // supply prose. Never convert agent_thought_chunk into panel text.
+          if (failed || !text || (update.name !== undefined && update.name !== name)) return;
+          const key = text.replace(/\s+/gu, ' ');
+          if (name === ACTIVITY_TOOL) {
+            authoredActivity = true;
+            if (activityTitles.size < MAX_ACTIVITY_TITLES && !activityTitles.has(key)) {
+              activityTitles.add(key);
+              publish({ type: 'activity', title: text, source: 'agent' });
             }
+          } else if (milestones.size < MAX_MILESTONES && !milestones.has(key)) {
+            milestones.add(key);
+            publish({ type: 'text', delta: `${text}\n\n`, progressId: `agy-milestone-${milestones.size}` });
           }
           return;
         }
         if (tool.id) publish({ type: 'tool_result', id: tool.id, isError: failed,
           output: failed ? '工具调用失败' : '工具调用已完成' });
-        if (!reportedToolResult) {
-          reportedToolResult = true;
-          publish({ type: 'progress', delta: '已收到步骤结果，AGY 继续处理。' });
-        }
       });
 
     function cancelAtCheckpoint(): void {
@@ -320,6 +345,8 @@ export class AgyAdapter implements AgentAdapter {
           stage = next ? '接续补充' : '执行请求';
           answer = '';
           tools.clear();
+          authoredActivity = false;
+          lastToolActivity = undefined;
           unknownToolState = turnObserved = cancelRequested = false;
           prompting = true;
           const response = await rpc.request('session/prompt', {

@@ -3,6 +3,7 @@ import type { CotMessagesMode, TenantBrand } from '../config/schema';
 import { log } from '../core/logger';
 import { toolHeaderText } from '../card/tool-render';
 import { markdownPost } from '../card/markdown-post';
+import { maskEmails } from '../card/mask-email';
 import type { RunState } from '../card/run-state';
 
 const ENDPOINTS: Record<TenantBrand, string> = {
@@ -447,7 +448,17 @@ export class CotPublisher {
       events = this.buffer.splice(0);
       const ref = this.ref!;
       for (let sent = 0; sent < events.length; sent += COT_EVENTS_PER_CALL) {
-        await this.client.update(ref, events.slice(sent, sent + COT_EVENTS_PER_CALL));
+        const batch = events.slice(sent, sent + COT_EVENTS_PER_CALL);
+        await this.client.update(ref, batch);
+        const titles = batch.flatMap(evt => {
+          if (evt.event_type !== 'TEXT_MESSAGE_CONTENT') return [];
+          const id = stringValue(JSON.parse(evt.content).messageId);
+          return id?.startsWith('activity-') ? [id] : [];
+        });
+        if (titles.length) log.info('cot', 'activity-published', {
+          messageId: ref.messageId, titles: titles.length,
+          authored: titles.filter(id => id.startsWith('activity-agent-')).length,
+        });
       }
     })()
       .then(() => {
@@ -606,8 +617,13 @@ export async function consumeCotEvents(
         });
         continue;
       }
-      if (evt.type === 'text') {
-        latestProgress = ((textMessageOpen ? latestProgress : '') + evt.delta).slice(-1500);
+      if (evt.type === 'text' || evt.type === 'activity') {
+        // A panel-only heading is its own complete block, separate from
+        // commentary and from tools even when detailed display is disabled.
+        if (evt.type === 'activity') closeTextIfNeeded();
+        const delta = evt.type === 'activity'
+          ? `**${maskEmails(evt.title).replace(/[\\*_`[\]<>]/gu, '\\$&')}**\n` : evt.delta;
+        latestProgress = ((textMessageOpen ? latestProgress : '') + delta).slice(-1500);
         opts.onStatus?.(`执行中。\n\n${latestProgress}`);
         closeReasoningIfNeeded();
         if (!textStepOpen) {
@@ -616,13 +632,15 @@ export async function consumeCotEvents(
         }
         if (!textMessageOpen) {
           textMessageOpen = true;
-          textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
+          const prefix = evt.type === 'activity' ? `activity-${evt.source}` : 'text';
+          textMessageId = `${prefix}-${publisher.runId}-${++textMessageIndex}`;
           publisher.enqueue('TEXT_MESSAGE_START', { messageId: textMessageId, role: 'assistant' });
         }
         publisher.enqueue('TEXT_MESSAGE_CONTENT', {
           messageId: textMessageId,
-          delta: evt.delta,
+          delta,
         });
+        if (evt.type === 'activity') closeTextIfNeeded();
         continue;
       }
       if (evt.type === 'final_text') continue;
