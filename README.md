@@ -216,9 +216,11 @@ back to the next normal turn. The original prompt is not resent, and the
 executor does not change.
 
 The Lark progress panel shows short, live headings for what AGY is working on,
-even when tool details are hidden. Until AGY describes its current phase,
-the panel shows observed changes in tool category, without repeating consecutive
-actions of the same kind. These headings do not send chat messages. For a material
+even when tool details are hidden. Observed tool activity continues after the
+first heading: repeated actions are counted together, with in-flight,
+completed and failed actions distinguished. Tool snapshots are at least
+12 seconds apart and there are no idle updates. Panel updates do not send chat
+messages. For a material
 finding, completed milestone, or blocker, AGY can send a short written update
 as a reply to the original message in its chat or topic, even with the panel
 off. Routine steps do not generate these replies. The bridge sends at most

@@ -100,21 +100,55 @@ describe('native Antigravity ACP', () => {
     }
   });
 
+  it('keeps coalescing real tool activity after the first authored heading', async () => {
+    const h = await fixture('rolling-activity');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const run = h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'check the sample records', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const events: AgentEvent[] = [];
+    const drain = (async () => {
+      for await (const event of run.events) events.push(event);
+    })();
+    const titles = () => events.filter(e => e.type === 'activity').map(e => e.title);
+    try {
+      await vi.waitFor(() => expect(events.filter(e => e.type === 'tool_result')).toHaveLength(2));
+      expect(titles()).toEqual(['Checking date records']);
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(titles()).toEqual(['Checking date records', '已完成：读取文件 2 次']);
+
+      await h.finishTool();
+      await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use' && e.name === '执行命令')).toBe(true));
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(titles().at(-1)).toBe('进行中：执行命令 1 次');
+      const afterStart = titles();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(titles()).toEqual(afterStart);
+      expect(events.some(e => e.type === 'text' || e.type === 'final_text')).toBe(false);
+      expect(JSON.stringify(events)).not.toContain('private');
+    } finally {
+      await run.stop();
+      await drain;
+      vi.useRealTimers();
+    }
+  });
+
   // Billed native inference, with isolated input files and a synthetic Lark sink.
-  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('shows native AGY headings and a separate chat milestone during multi-stage work', async () => {
+  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('shows authored and tool headings plus a separate chat milestone during native AGY work', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'bridge-acp-milestone-'));
     dirs.push(cwd);
     await writeFile(join(cwd, 'plan.txt'), 'Opening count: 36\n');
     await writeFile(join(cwd, 'ledger.txt'), 'Opening count: 34\n');
     await writeFile(join(cwd, 'correction.txt'), 'Confirmed final count: 35\n');
+    await writeFile(join(cwd, 'verify.mjs'), "await new Promise(resolve => setTimeout(resolve, 16_000)); console.log('35');\n");
     const run = new AgyAdapter().run({ runId: 'native-milestone', cwd, model: 'gemini-4-neon',
       reasoningEffort: 'low', sandbox: 'danger-full-access', stopGraceMs: 0,
       prompt: 'Read plan.txt and ledger.txt separately to reconcile the opening counts. Let me know what differs '
-        + 'before checking correction.txt. Then reply with only the confirmed final count. '
-        + 'Use only those three scratch files and do not change anything.' });
+        + 'before checking correction.txt. Then run node verify.mjs and wait for its result (about 16 seconds) '
+        + 'to verify the corrected count before giving only the final number. Work only in this scratch directory and do not change anything.' });
     const replies: string[] = [];
     const order: string[] = [];
     const headings: string[] = [];
+    const toolHeadings: string[] = [];
     const panelEvents = new Readable({ objectMode: true, read() {} });
     const panel = new CotPublisher({ runId: run.runId, chatId: 'oc_synthetic', originMessageId: 'om_synthetic',
       scope: 'oc_synthetic:omt_synthetic', inputPreview: 'Reconcile the sample counts', client: {
@@ -126,6 +160,9 @@ describe('native Antigravity ACP', () => {
             if (messageId.startsWith('activity-agent-')) {
               headings.push(delta.trim());
               order.push('heading');
+            } else if (messageId.startsWith('activity-tool-')) {
+              toolHeadings.push(delta.trim());
+              order.push('tool-heading');
             }
           }
         },
@@ -147,7 +184,9 @@ describe('native Antigravity ACP', () => {
       for await (const evt of forwardCommentary(run.events, sink, run.runId, 'om_synthetic', true)) {
         panelEvents.push(evt);
         if (evt.type === 'final_text') {
-          expect(evt.content.trim()).toBe('35');
+          // ACP does not label ordinary assistant text by phase. Keep AGY's
+          // final response intact rather than treating its wording as a gate.
+          expect(evt.content.trimEnd().split('\n').at(-1)).toBe('35');
           order.push('final');
         }
         if (evt.type === 'error') throw new Error(evt.message);
@@ -156,7 +195,9 @@ describe('native Antigravity ACP', () => {
       expect(replies[0]).toContain('36');
       expect(replies[0]).toContain('34');
       expect(headings.length).toBeGreaterThan(0);
+      expect(toolHeadings.length).toBeGreaterThan(0);
       expect(order.indexOf('heading')).toBeLessThan(order.indexOf('final'));
+      expect(order.indexOf('tool-heading')).toBeLessThan(order.indexOf('final'));
       expect(order.indexOf('commentary')).toBeLessThan(order.indexOf('final'));
       expect(headings.every(heading => !replies.some(reply => heading.includes(reply)))).toBe(true);
     } finally {
@@ -203,7 +244,7 @@ describe('native Antigravity ACP', () => {
         { type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' },
       ]);
       expect(events.filter(event => event.type === 'activity')).toEqual([
-        { type: 'activity', title: '读取文件', source: 'tool' },
+        { type: 'activity', title: '已完成：读取文件 1 次；失败：Antigravity 工具 1 次', source: 'tool' },
       ]);
       expect(read).toMatchObject({ type: 'tool_use', name: '读取文件', input: undefined });
       expect(other).toMatchObject({ type: 'tool_use', name: 'Antigravity 工具', input: undefined });
@@ -403,6 +444,25 @@ createInterface({ input: process.stdin }).on('line', line => {
     text(params.sessionId, 'agent_message_chunk', 'test ');
     text(params.sessionId, 'agent_message_chunk', 'reply');
     result = { stopReason: 'end_turn' };
+    if (fault === 'rolling-activity') {
+      const send = (u) => update(params.sessionId, u);
+      const publicNote = { name: 'mcp_lark-bridge-progress_report_activity', toolCallId: 'activity',
+        rawInput: { title: 'Checking date records' } };
+      send({ ...publicNote, sessionUpdate: 'tool_call', status: 'in_progress' });
+      send({ ...publicNote, sessionUpdate: 'tool_call_update', status: 'completed' });
+      for (const toolCallId of ['read-1', 'read-2']) {
+        send({ toolCallId, sessionUpdate: 'tool_call', status: 'in_progress', kind: 'read',
+          rawInput: { path: 'private filename' } });
+        send({ toolCallId, sessionUpdate: 'tool_call_update', status: 'completed', rawOutput: 'private result' });
+      }
+      const timer = setInterval(() => {
+        if (!existsSync(${JSON.stringify(toolDone)})) return;
+        clearInterval(timer);
+        send({ toolCallId: 'run-command', sessionUpdate: 'tool_call', kind: 'execute', status: 'in_progress',
+          rawInput: { command: 'private command' }, title: 'private tool title' });
+      }, 10);
+      return;
+    }
     if (fault === 'progress' || fault === 'commentary') {
       const activity = (sessionId, toolCallId, title, status = 'completed') => {
         const event = { toolCallId, name: 'mcp_lark-bridge-progress_report_activity', kind: 'other',

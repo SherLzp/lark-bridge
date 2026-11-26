@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from './types';
 import type { AgentModelChoice } from './models';
+import { AgyPanelActivity } from './agy-panel-activity';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from './lark-channel-env';
 import { StdioRpc, rpcObject, type RpcObject } from './stdio-rpc';
 
@@ -19,7 +20,6 @@ const PROGRESS_TOOL = `mcp_${PROGRESS_SERVER}_report_progress`;
 const ACTIVITY_TOOL = `mcp_${PROGRESS_SERVER}_report_activity`;
 const MAX_MILESTONES = 3;
 const MAX_ACTIVITY_TITLES = 12;
-const MAX_TOOL_TITLES = 8;
 const PROGRESS_INSTRUCTION = '飞书过程面板用 report_activity 显示当前在做什么，只发简短的动作标题，例如“对照两份台账”或“核验修复结果”。'
   + '多阶段任务确定第一项实际工作后，在开始第一批工具操作前报首个标题；转入不同阶段时再报，不等最终答案，也不逐工具播报。短任务无需加标题。'
   + '用户补充后，仅在实际工作方向改变时更新标题。标题只进面板，不是群消息；不要用“处理中”代替具体动作。'
@@ -41,7 +41,7 @@ function publicLine(message: unknown, limit: number): string | undefined {
   if (text && !/[\u0000-\u001f\u007f-\u009f]/u.test(text)) return text;
 }
 
-function progressToolName(kind: unknown): string | undefined {
+function progressToolName(kind: unknown): string {
   switch (kind) {
     case 'read': return '读取文件';
     case 'edit': return '编辑文件';
@@ -50,6 +50,7 @@ function progressToolName(kind: unknown): string | undefined {
     case 'execute': return '执行命令';
     case 'search': return '搜索';
     case 'fetch': return '读取外部内容';
+    default: return 'Antigravity 工具';
   }
 }
 
@@ -188,12 +189,10 @@ export class AgyAdapter implements AgentAdapter {
     let followUp: { prompt: string; allowed: () => boolean; settle: (sent: boolean) => void } | undefined;
     let answer = '';
     let stage = '启动';
-    let authoredActivity = false;
-    let lastToolActivity: string | undefined;
-    let toolActivityCount = 0;
     const events = new Readable({ objectMode: true, read() {} });
     const publish = (event: AgentEvent) => events.push(event);
-    const tools = new Map<string, { id?: string; finished: boolean; publication?: AgyPublication }>();
+    const panelActivity = new AgyPanelActivity(publish);
+    const tools = new Map<string, { id?: string; category?: string; finished: boolean; publication?: AgyPublication }>();
     const milestones = new Set<string>();
     const activityTitles = new Set<string>();
     const settleFollowUp = (sent: boolean): void => {
@@ -227,23 +226,16 @@ export class AgyAdapter implements AgentAdapter {
         let tool = tools.get(callId);
         if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
           const publication = publicTool(update);
+          const category = publication ? undefined : progressToolName(update.kind);
           tool = {
             id: !publication && toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined,
+            category,
             finished: false,
             publication,
           };
           tools.set(callId, tool);
-          if (tool.id) {
-            // Until AGY supplies a heading, show observed changes of tool category,
-            // not guessed business progress or native commands, paths and titles.
-            const category = progressToolName(update.kind);
-            if (!authoredActivity && category && category !== lastToolActivity && toolActivityCount < MAX_TOOL_TITLES) {
-              lastToolActivity = category;
-              toolActivityCount++;
-              publish({ type: 'activity', title: category, source: 'tool' });
-            }
-            publish({ type: 'tool_use', id: tool.id, name: category ?? 'Antigravity 工具', input: undefined });
-          }
+          if (category) panelActivity.started(category);
+          if (tool.id && category) publish({ type: 'tool_use', id: tool.id, name: category, input: undefined });
         }
         if (!tool) {
           if (!finished) unknownToolState = true;
@@ -259,10 +251,9 @@ export class AgyAdapter implements AgentAdapter {
           if (failed || !text || (update.name !== undefined && update.name !== name)) return;
           const key = text.replace(/\s+/gu, ' ');
           if (name === ACTIVITY_TOOL) {
-            authoredActivity = true;
             if (activityTitles.size < MAX_ACTIVITY_TITLES && !activityTitles.has(key)) {
               activityTitles.add(key);
-              publish({ type: 'activity', title: text, source: 'agent' });
+              panelActivity.authored(text);
             }
           } else if (milestones.size < MAX_MILESTONES && !milestones.has(key)) {
             milestones.add(key);
@@ -270,6 +261,7 @@ export class AgyAdapter implements AgentAdapter {
           }
           return;
         }
+        if (tool.category) panelActivity.finished(tool.category, failed);
         if (tool.id) publish({ type: 'tool_result', id: tool.id, isError: failed,
           output: failed ? '工具调用失败' : '工具调用已完成' });
       });
@@ -299,6 +291,7 @@ export class AgyAdapter implements AgentAdapter {
     const stop = async () => {
       if (!stopping) {
         stopping = true;
+        panelActivity.resetTurn();
         settleFollowUp(false);
         if (prompting && sessionId) {
           if (!cancelRequested) rpc.notify('session/cancel', { sessionId });
@@ -345,8 +338,6 @@ export class AgyAdapter implements AgentAdapter {
           stage = next ? '接续补充' : '执行请求';
           answer = '';
           tools.clear();
-          authoredActivity = false;
-          lastToolActivity = undefined;
           unknownToolState = turnObserved = cancelRequested = false;
           prompting = true;
           const response = await rpc.request('session/prompt', {
@@ -361,6 +352,7 @@ export class AgyAdapter implements AgentAdapter {
             publish({ type: 'progress', delta: '补充已交给同一个 AGY 会话。' });
           } : undefined);
           prompting = false;
+          panelActivity.resetTurn();
           if (stopping) throw new Error('AGY cancelled');
           const ended = response.stopReason === 'end_turn';
           // If cancel raced a natural end, do not let that notification hit a new prompt.
@@ -382,6 +374,7 @@ export class AgyAdapter implements AgentAdapter {
         publish({ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed', message });
       } finally {
         accepting = false;
+        panelActivity.resetTurn();
         settleFollowUp(false);
         rpc.close();
         events.push(null);
