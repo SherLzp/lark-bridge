@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgyAdapter, listAgyModels } from '../../src/agent/agy';
 import type { AgentEvent } from '../../src/agent/types';
 
@@ -57,6 +57,46 @@ describe('native Antigravity ACP', () => {
   });
 });
 
+  it.each(['complete', 'cancel'] as const)('streams only safe tool states before %s', async (ending) => {
+    const h = await fixture('progress');
+    const run = h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'current-scope text', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const events: AgentEvent[] = [];
+    const drain = (async () => {
+      for await (const event of run.events) events.push(event);
+    })();
+    try {
+      // The ACP prompt stays open until the test explicitly completes or cancels it.
+      await vi.waitFor(() => expect(events).toHaveLength(4), { timeout: 2_000 });
+      const [read, , other] = events;
+      expect(read).toMatchObject({ type: 'tool_use', name: '读取文件', input: undefined });
+      expect(other).toMatchObject({ type: 'tool_use', name: 'Antigravity 工具', input: undefined });
+      if (read?.type !== 'tool_use' || other?.type !== 'tool_use') throw new Error('Expected tool starts');
+      expect(read.id).not.toBe(other.id);
+      expect(events[1]).toEqual({
+        type: 'tool_result', id: read.id, output: '工具调用已完成', isError: false,
+      });
+      expect(events[3]).toEqual({
+        type: 'tool_result', id: other.id, output: '工具调用失败', isError: true,
+      });
+      expect(JSON.stringify(events)).not.toContain('private');
+
+      if (ending === 'complete') await h.finishPrompt();
+      else await run.stop();
+      await drain;
+      expect(events.slice(4)).toEqual(ending === 'complete' ? [
+        { type: 'system', sessionId: 'agy-new', model: 'gemini-4-neon' },
+        { type: 'final_text', content: 'test reply' },
+        { type: 'done', sessionId: 'agy-new', terminationReason: 'normal' },
+      ] : [
+        { type: 'error', message: 'AGY 已停止。', terminationReason: 'interrupted' },
+      ]);
+    } finally {
+      await run.stop();
+      await drain;
+    }
+  });
+
 async function collect(run: ReturnType<AgyAdapter['run']>): Promise<AgentEvent[]> {
   const result: AgentEvent[] = [];
   for await (const event of run.events) result.push(event);
@@ -69,10 +109,11 @@ async function fixture(fault?: string) {
   dirs.push(cwd);
   const log = join(cwd, 'calls.jsonl');
   const binary = join(cwd, 'agy.cjs');
+  const finish = join(cwd, 'finish-prompt');
   await writeFile(log, '');
   await writeFile(binary, `#!/usr/bin/env node
 const { createInterface } = require('node:readline');
-const { appendFileSync } = require('node:fs');
+const { appendFileSync, existsSync } = require('node:fs');
 const fault = ${JSON.stringify(fault)};
 const log = ${JSON.stringify(log)};
 const capture = v => appendFileSync(log, JSON.stringify(v) + '\\n');
@@ -107,14 +148,32 @@ createInterface({ input: process.stdin }).on('line', line => {
     result = { configOptions: options() };
   }
   if (method === 'session/prompt') {
-    const update = (sessionId, sessionUpdate, text) => emit({ method: 'session/update', params: {
-      sessionId, update: { sessionUpdate, content: { type: 'text', text } },
-    } });
-    update('another-session', 'agent_message_chunk', 'other group');
-    update(params.sessionId, 'agent_thought_chunk', 'private thought');
-    update(params.sessionId, 'agent_message_chunk', 'test ');
-    update(params.sessionId, 'agent_message_chunk', 'reply');
+    const update = (sessionId, update) => emit({ method: 'session/update', params: { sessionId, update } });
+    const text = (sessionId, sessionUpdate, text) => update(sessionId, { sessionUpdate, content: { type: 'text', text } });
+    text('another-session', 'agent_message_chunk', 'other group');
+    text(params.sessionId, 'agent_thought_chunk', 'private thought');
+    text(params.sessionId, 'agent_message_chunk', 'test ');
+    text(params.sessionId, 'agent_message_chunk', 'reply');
     result = { stopReason: 'end_turn' };
+    if (fault === 'progress') {
+      const read = { sessionUpdate: 'tool_call', toolCallId: 'private-id', kind: 'read',
+        status: 'in_progress', title: 'private title', rawInput: { path: 'private path' } };
+      const completed = { sessionUpdate: 'tool_call_update', toolCallId: read.toolCallId, status: 'completed',
+        rawOutput: 'private output', content: [{ type: 'content', content: { type: 'text', text: 'private text' } }] };
+      update('another-session', { ...read, toolCallId: 'other-session-tool' });
+      update(params.sessionId, read);
+      update(params.sessionId, read);
+      update(params.sessionId, completed);
+      update(params.sessionId, completed);
+      update(params.sessionId, { ...completed, toolCallId: 'unstarted-tool' });
+      update(params.sessionId, { ...read, toolCallId: 'tool-2', kind: 'private kind', status: 'failed' });
+      const timer = setInterval(() => {
+        if (!existsSync(${JSON.stringify(finish)})) return;
+        clearInterval(timer);
+        emit({ id, result });
+      }, 10);
+      return;
+    }
   }
   emit({ id, result });
 });
@@ -122,6 +181,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   await chmod(binary, 0o700);
   return {
     cwd, binary, agent: new AgyAdapter({ binary }),
+    finishPrompt: () => writeFile(finish, ''),
     calls: async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean)
       .map(line => JSON.parse(line) as { method?: string; params?: unknown }),
   };

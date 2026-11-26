@@ -202,6 +202,10 @@ sandbox enabled and uses its native automatic tool approval option
 policy. A restricted profile cannot enable this route, and AGY errors do not
 fall back to Codex.
 
+With tool calls enabled, the Lark progress panel shows AGY tool categories and
+completion states while the turn runs. It does not show native reasoning, tool
+arguments, or tool output. The final answer still goes out once, at the end.
+
 Codex threads and AGY sessions stay separate and are bound to this profile,
 chat or topic, workspace, and policy. The bridge hands over up to eight recent
 completed text exchanges, not attachments, quoted or forwarded payloads, tool

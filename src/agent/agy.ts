@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from './types';
@@ -11,6 +12,18 @@ import { StdioRpc, rpcObject, type RpcObject } from './stdio-rpc';
 const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'];
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
 const TURN_TIMEOUT_MS = 30 * 60 * 1000;
+const MAX_PROGRESS_TOOLS = 128;
+
+function progressToolName(kind: unknown): string {
+  switch (kind) {
+    case 'read': return '读取文件';
+    case 'edit': return '编辑文件';
+    case 'execute': return '执行命令';
+    case 'search': return '搜索';
+    case 'fetch': return '读取外部内容';
+    default: return 'Antigravity 工具';
+  }
+}
 
 export function isAgyModel(model: unknown): model is string {
   return typeof model === 'string' && GEMINI_MODELS.includes(model);
@@ -114,15 +127,35 @@ export class AgyAdapter implements AgentAdapter {
     let stopping = false;
     let answer = '';
     let stage = '启动';
+    const events = new Readable({ objectMode: true, read() {} });
+    const publish = (event: AgentEvent) => events.push(event);
+    const tools = new Map<string, { id: string; finished: boolean }>();
     const rpc = new StdioRpc(this.config.binary ?? 'agy', [...BASE_ARGS, '--dangerously-skip-permissions'],
       { cwd, env: agyProcessEnv(this.config.lark) }, (method, params) => {
-        if (!prompting || method !== 'session/update' || params.sessionId !== sessionId) return;
+        if (!prompting || stopping || method !== 'session/update' || params.sessionId !== sessionId) return;
         const update = rpcObject(params.update);
-        const content = rpcObject(update.content);
-        if (update.sessionUpdate !== 'agent_message_chunk' || content.type !== 'text'
-          || typeof content.text !== 'string') return;
-        if (answer.length + content.text.length > 256_000) throw new Error('AGY response too large');
-        answer += content.text;
+        if (update.sessionUpdate === 'agent_message_chunk') {
+          const content = rpcObject(update.content);
+          if (content.type !== 'text' || typeof content.text !== 'string') return;
+          if (answer.length + content.text.length > 256_000) throw new Error('AGY response too large');
+          answer += content.text;
+          return;
+        }
+        if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return;
+        const callId = update.toolCallId;
+        if (typeof callId !== 'string' || !callId || callId.length > 256) return;
+        let tool = tools.get(callId);
+        if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
+          tool = { id: `agy-tool-${tools.size + 1}`, finished: false };
+          tools.set(callId, tool);
+          // Only the category and status belong on the shared chat's progress card.
+          publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
+        }
+        if (!tool || tool.finished || (update.status !== 'completed' && update.status !== 'failed')) return;
+        tool.finished = true;
+        const failed = update.status === 'failed';
+        publish({ type: 'tool_result', id: tool.id, isError: failed,
+          output: failed ? '工具调用失败' : '工具调用已完成' });
       });
 
     const waitForExit = (timeoutMs: number) => Promise.race([
@@ -140,7 +173,7 @@ export class AgyAdapter implements AgentAdapter {
       await rpc.exited;
     };
 
-    const result = (async (): Promise<AgentEvent[]> => {
+    void (async () => {
       try {
         const capabilities = await initialize(rpc);
         if (!capabilities.resume || !capabilities.close) throw new Error('ACP resume and close required');
@@ -169,22 +202,20 @@ export class AgyAdapter implements AgentAdapter {
         if (response.stopReason !== 'end_turn' || !answer.trim()) throw new Error('AGY did not finish');
         stage = '保存会话';
         await rpc.request('session/close', { sessionId }, 5_000);
-        return [
-          { type: 'system', sessionId, model },
-          { type: 'final_text', content: answer },
-          { type: 'done', sessionId, terminationReason: 'normal' },
-        ];
+        publish({ type: 'system', sessionId, model });
+        publish({ type: 'final_text', content: answer });
+        publish({ type: 'done', sessionId, terminationReason: 'normal' });
       } catch {
-        return [{ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed',
-          message: stopping ? 'AGY 已停止。' : `AGY 未能${stage}。本次没有自动切回 Codex。` }];
+        publish({ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed',
+          message: stopping ? 'AGY 已停止。' : `AGY 未能${stage}。本次没有自动切回 Codex。` });
       } finally {
         rpc.close();
+        events.push(null);
       }
     })();
 
     return {
-      runId: opts.runId, followUpMode: 'queue', stop, waitForExit,
-      events: { async *[Symbol.asyncIterator]() { yield* await result; } },
+      runId: opts.runId, followUpMode: 'queue', stop, waitForExit, events,
     };
   }
 }

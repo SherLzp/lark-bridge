@@ -208,6 +208,9 @@ Bridge 通过 [官方 ACP](https://antigravity.google/docs/ide/extensions/acp/#o
 加 `--dangerously-skip-permissions` 自动批准工具操作。不放宽受限 profile 的权限；
 AGY 运行失败不会自动切回 Codex。
 
+开启工具调用显示后，飞书进度面板会实时显示 AGY 调用的工具类型，以及完成或失败状态。
+不显示内部思考、工具参数或输出；最终答复仍在整轮结束后单独发送。
+
 Codex 和 AGY 各自保留原生会话。换执行器时接上当前群或话题最近最多 8 轮已完成
 的对话文本，不带附件、引用、转发、工具输出、审批或其他群的历史。工作目录和权限
 不同的会话不会互用。`/new` 重置当前范围内两边的会话；Codex 加速档位不适用于 AGY。
