@@ -207,10 +207,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const pool = new ProcessPool(() => getMaxConcurrentRuns(controls.cfg));
   const executor = new RunExecutor({ agent, pool, activeRuns });
   const imPaths = resolveAppPaths({ rootDir: dirname(controls.configPath), profile: controls.profile });
-  const agyAgent = deps.agyAgent ?? new AgyAdapter({ lark: {
-    profile: imPaths.profile, rootDir: imPaths.rootDir,
-    larkCliSourceConfigFile: imPaths.larkCliSourceConfigFile, larkCliConfigDir: imPaths.larkCliConfigDir,
-  } });
+  const agyAgent = deps.agyAgent ?? new AgyAdapter({
+    memory: () => controls.profileConfig.agyMemory,
+    lark: {
+      profile: imPaths.profile, rootDir: imPaths.rootDir,
+      larkCliSourceConfigFile: imPaths.larkCliSourceConfigFile, larkCliConfigDir: imPaths.larkCliConfigDir,
+    },
+  });
 
   // Resolve the App Secret to plaintext. The config field can be a literal
   // string, a "${VAR}" template, or a {source, id} SecretRef referencing

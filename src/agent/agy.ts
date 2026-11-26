@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from './types';
 import type { AgentModelChoice } from './models';
@@ -110,7 +111,11 @@ async function select(rpc: StdioRpc, state: RpcObject, sessionId: string, config
 export class AgyAdapter implements AgentAdapter {
   readonly id = 'agy';
   readonly displayName = 'Antigravity';
-  constructor(private readonly config: { binary?: string; lark?: LarkChannelEnvContext } = {}) {}
+  constructor(private readonly config: {
+    binary?: string;
+    lark?: LarkChannelEnvContext;
+    memory?: () => ProfileConfig['agyMemory'];
+  } = {}) {}
 
   async isAvailable(): Promise<boolean> {
     return listAgyModels(this.config.binary).then(models => models.length > 0, () => false);
@@ -122,6 +127,12 @@ export class AgyAdapter implements AgentAdapter {
       throw new Error('AGY requires a verified full-access IM workspace and an eligible Gemini model');
     }
     const { cwd, model } = opts;
+    const memory = this.config.memory?.();
+    const mcpServers = memory?.workspace === cwd ? [{
+      name: 'repository-memory', command: process.execPath, env: [],
+      args: [fileURLToPath(new URL(`${import.meta.url.endsWith('/agy.ts') ? '../..' : '..'}/bin/agy-obsidian-mcp.mjs`,
+        import.meta.url)), cwd, memory.vault],
+    }] : [];
     let sessionId: string | undefined;
     let prompting = false;
     let stopping = false;
@@ -179,8 +190,8 @@ export class AgyAdapter implements AgentAdapter {
         if (!capabilities.resume || !capabilities.close) throw new Error('ACP resume and close required');
         stage = opts.sessionId ? '恢复会话' : '新建会话';
         const state = opts.sessionId
-          ? await rpc.request('session/resume', { sessionId: nativeId(opts.sessionId), cwd, mcpServers: [] })
-          : await rpc.request('session/new', { cwd, mcpServers: [] });
+          ? await rpc.request('session/resume', { sessionId: nativeId(opts.sessionId), cwd, mcpServers })
+          : await rpc.request('session/new', { cwd, mcpServers });
         sessionId = nativeId(state.sessionId ?? opts.sessionId);
         if (opts.sessionId && sessionId !== opts.sessionId) throw new Error('ACP session substitution');
         stage = '设置模型';

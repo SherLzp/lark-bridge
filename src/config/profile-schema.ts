@@ -1,3 +1,4 @@
+import { isAbsolute, resolve } from 'node:path';
 import { validateSchedulerConfig, type SchedulerConfig } from '../scheduler/contracts';
 import type {
   AppCredentials,
@@ -161,6 +162,7 @@ export interface ProfileConfig {
   permissions: PermissionConfig;
   permissionSource?: PermissionSource;
   codex?: CodexConfig;
+  agyMemory?: { workspace: string; vault: string };
   attachments: AttachmentConfig;
   comments: CommentConfig;
   /** In-meeting agent settings. See {@link MeetingConfig}. */
@@ -243,6 +245,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     sandbox?: Partial<SandboxConfig>;
     permissions?: Partial<PermissionConfig>;
     codex?: CodexConfig & { flags?: unknown };
+    agyMemory?: ProfileConfig['agyMemory'];
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
     meeting?: unknown;
@@ -276,6 +279,12 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   const comments = normalizeComments(raw.comments);
   const meeting = normalizeMeeting(raw.meeting);
   const larkCli = normalizeLarkCli(raw.larkCli);
+  const agyMemory = raw.agyMemory;
+  if (agyMemory !== undefined && (!agyMemory || typeof agyMemory.workspace !== 'string' ||
+      !isAbsolute(agyMemory.workspace) || typeof agyMemory.vault !== 'string' ||
+      !agyMemory.vault.trim() || agyMemory.vault.length > 80 || /[\\/\x00-\x1f]/.test(agyMemory.vault))) {
+    throw new Error('agyMemory requires an absolute workspace and an Obsidian vault name');
+  }
 
   return {
     schemaVersion: 2,
@@ -290,6 +299,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     permissions,
     permissionSource,
     ...(raw.codex ? { codex: normalizeCodex(raw.codex) } : {}),
+    ...(agyMemory ? { agyMemory: { workspace: resolve(agyMemory.workspace), vault: agyMemory.vault.trim() } } : {}),
     attachments: {
       maxCount: numberOr(raw.attachments?.maxCount, 10),
       maxBytes: numberOr(raw.attachments?.maxBytes, 100 * 1024 * 1024),

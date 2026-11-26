@@ -206,6 +206,13 @@ With tool calls enabled, the Lark progress panel shows AGY tool categories and
 completion states while the turn runs. It does not show native reasoning, tool
 arguments, or tool output. The final answer still goes out once, at the end.
 
+To let AGY consult an existing Obsidian vault, the local operator can set
+`agyMemory: { "workspace": "/absolute/workspace", "vault": "docs" }` on the
+Codex profile. This opt-in applies only to the exact, resolved workspace.
+The vault must belong to that workspace. A session tool searches or reads
+Markdown notes under `memory/` using the official `obsidian` CLI. It adds
+no write tools and does not change the native terminal sandbox.
+
 Codex threads and AGY sessions stay separate and are bound to this profile,
 chat or topic, workspace, and policy. The bridge hands over up to eight recent
 completed text exchanges, not attachments, quoted or forwarded payloads, tool

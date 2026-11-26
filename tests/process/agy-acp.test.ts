@@ -97,6 +97,25 @@ describe('native Antigravity ACP', () => {
     }
   });
 
+  it('attaches repository memory only in its configured workspace, including on resume', async () => {
+    const h = await fixture();
+    const other = await mkdtemp(join(tmpdir(), 'agy-other-workspace-'));
+    dirs.push(other);
+    const agent = new AgyAdapter({ binary: h.binary, memory: () => ({ workspace: h.cwd, vault: 'docs' }) });
+    for (const cwd of [h.cwd, other]) {
+      await collect(agent.run({ runId: 'run', cwd, model: 'gemini-4-neon',
+        prompt: 'current-scope text', sessionId: 'agy-previous', sandbox: 'danger-full-access' }));
+    }
+    const resumes = (await h.calls()).filter(call => call.method === 'session/resume');
+    expect(resumes.map(call => call.params)).toMatchObject([
+      { cwd: h.cwd, mcpServers: [{
+        name: 'repository-memory', command: process.execPath,
+        args: [expect.stringMatching(/agy-obsidian-mcp\.mjs$/), h.cwd, 'docs'],
+      }] },
+      { cwd: other, mcpServers: [] },
+    ]);
+  });
+
 async function collect(run: ReturnType<AgyAdapter['run']>): Promise<AgentEvent[]> {
   const result: AgentEvent[] = [];
   for await (const event of run.events) result.push(event);

@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   accessToClaudePermissionMode,
@@ -25,6 +26,20 @@ describe('task integration opt-in', () => {
 });
 
 describe('profile schema', () => {
+  it('keeps AGY memory opt-in and requires an absolute workspace and a named vault', () => {
+    const profile = createDefaultProfileConfig({
+      agentKind: 'codex', accounts: { app }, codex: { binaryPath: 'codex' },
+    });
+    const workspace = resolve('workspace');
+    expect(profile.agyMemory).toBeUndefined();
+    expect(normalizeProfileConfig({ ...profile, agyMemory: { workspace, vault: ' docs ' } }).agyMemory)
+      .toEqual({ workspace, vault: 'docs' });
+    expect(() => normalizeProfileConfig({ ...profile, agyMemory: { workspace: '.', vault: 'docs' } }))
+      .toThrow(/absolute workspace/);
+    expect(() => normalizeProfileConfig({ ...profile, agyMemory: { workspace, vault: '../docs' } }))
+      .toThrow(/vault name/);
+  });
+
   it('defaults Claude sandbox to danger-full-access through canonical permissions', () => {
     const cfg = createDefaultProfileConfig({
       agentKind: 'claude',
