@@ -1131,9 +1131,9 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   }
   const requested = args.trim().split(/\s+/)[0] ?? '';
   const show = !requested;
-  const gemini = isAgyModel(requested);
+  const nativeAgy = isAgyModel(requested);
   const canUseAgy = allowsAgy(ctx.controls.profileConfig);
-  if (gemini && !canUseAgy) {
+  if (nativeAgy && !canUseAgy) {
     await reply(ctx, '原生 AGY 仅在全权限 Codex profile 中启用，当前模型未改变。');
     return;
   }
@@ -1141,15 +1141,15 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   let catalog: AgentModelCatalog = { models: [], providers: [] };
   const unavailable: string[] = [];
   const [codex, agy] = await Promise.allSettled([
-    show || (!gemini && args.trim().toLowerCase() !== 'default') ? loadModelCatalog(ctx) : Promise.resolve(undefined),
-    canUseAgy && (show || gemini) ? listAgyModels() : Promise.resolve(undefined),
+    show || (!nativeAgy && args.trim().toLowerCase() !== 'default') ? loadModelCatalog(ctx) : Promise.resolve(undefined),
+    canUseAgy && (show || nativeAgy) ? listAgyModels() : Promise.resolve(undefined),
   ]);
   if (codex.status === 'fulfilled' && codex.value) catalog = codex.value;
   if (codex.status === 'rejected') unavailable.push('Codex');
   if (agy.status === 'fulfilled' && agy.value?.length) {
     catalog.models.push(...agy.value);
     catalog.providers.push('agy');
-  } else if (canUseAgy && (show || gemini)) unavailable.push('AGY');
+  } else if (canUseAgy && (show || nativeAgy)) unavailable.push('AGY');
   if (!show && unavailable.length) {
     await reply(ctx, `暂时无法读取 ${unavailable.join('、')} 模型目录，当前模型未改变。`);
     return;

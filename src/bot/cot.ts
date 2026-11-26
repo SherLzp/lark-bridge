@@ -539,7 +539,9 @@ export async function consumeCotEvents(
 
   try {
     opts.onStatus?.('执行中。');
-    for await (const evt of events) {
+    for await (const event of events) {
+      if (event.type === 'progress' && opts.showTools !== false) continue;
+      const evt: AgentEvent = event.type === 'progress' ? { type: 'text', delta: `${event.delta}\n` } : event;
       if (evt.type === 'system' || evt.type === 'usage') continue;
       // Keep the pre-quiet-mode framing: end the initial step before agent content.
       closeStatus();

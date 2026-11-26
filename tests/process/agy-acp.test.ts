@@ -9,14 +9,22 @@ const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
 describe('native Antigravity ACP', () => {
-  it('lists the three Gemini models without inference or automatic permissions', async () => {
+  it('lists available Gemini and Opus models with their own efforts, without inference or auto-approval', async () => {
     const h = await fixture();
-    expect((await listAgyModels(h.binary)).map(m => m.model)).toEqual([
-      'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon',
+    const catalog = await listAgyModels(h.binary);
+    expect(catalog.map(m => m.model)).toEqual([
+      'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5',
     ]);
+    expect(catalog.find(m => m.model === 'claude-opus-5-5')).toMatchObject({
+      modelProvider: 'agy', efforts: ['low', 'medium', 'high'], defaultEffort: 'high',
+    });
+    expect(catalog.find(m => m.model === 'gemini-4-carbon')?.efforts)
+      .toEqual(['low', 'medium', 'high']);
+    expect(catalog.find(m => m.model === 'gemini-4-neon')?.efforts).toContain('xhigh');
     const calls = await h.calls();
     expect(calls[0]).toMatchObject({ argv: expect.not.arrayContaining(['--dangerously-skip-permissions']) });
-    expect(calls.map(c => c.method)).toEqual([undefined, 'initialize', 'session/new', 'session/close']);
+    expect(calls.map(c => c.method)).not.toContain('session/prompt');
+    expect(calls.at(-1)?.method).toBe('session/close');
   });
 
   it('resumes its own session, selects the exact model, and ignores hidden updates', async () => {
@@ -24,6 +32,7 @@ describe('native Antigravity ACP', () => {
     const events = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
       reasoningEffort: 'high', prompt: 'current-scope text', sessionId: 'agy-previous', sandbox: 'danger-full-access' }));
     expect(events).toEqual([
+      { type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' },
       { type: 'system', sessionId: 'agy-previous', model: 'gemini-4-neon' },
       { type: 'final_text', content: 'test reply' },
       { type: 'done', sessionId: 'agy-previous', terminationReason: 'normal' },
@@ -41,7 +50,7 @@ describe('native Antigravity ACP', () => {
   it('never prompts if the upstream substitutes a model or refuses to resume', async () => {
     for (const [mode, id] of [['substitute', undefined], ['broken-session', 'agy-previous']] as const) {
       const h = await fixture(mode);
-      const [result] = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+      const [result] = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-hydrogen',
         prompt: 'must not be sent', sessionId: id, sandbox: 'danger-full-access' }));
       expect(result).toMatchObject({ type: 'error' });
       expect(JSON.stringify(result)).not.toContain('private diagnostic');
@@ -67,16 +76,22 @@ describe('native Antigravity ACP', () => {
     })();
     try {
       // The ACP prompt stays open until the test explicitly completes or cancels it.
-      await vi.waitFor(() => expect(events).toHaveLength(4), { timeout: 2_000 });
-      const [read, , other] = events;
+      await vi.waitFor(() => expect(events).toHaveLength(7), { timeout: 2_000 });
+      const toolEvents = events.filter(event => event.type === 'tool_use' || event.type === 'tool_result');
+      const [read, , other] = toolEvents;
+      expect(events.filter(event => event.type === 'progress')).toEqual([
+        { type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' },
+        { type: 'progress', delta: 'AGY 正在执行任务步骤。' },
+        { type: 'progress', delta: '已收到步骤结果，AGY 继续处理。' },
+      ]);
       expect(read).toMatchObject({ type: 'tool_use', name: '读取文件', input: undefined });
       expect(other).toMatchObject({ type: 'tool_use', name: 'Antigravity 工具', input: undefined });
       if (read?.type !== 'tool_use' || other?.type !== 'tool_use') throw new Error('Expected tool starts');
       expect(read.id).not.toBe(other.id);
-      expect(events[1]).toEqual({
+      expect(toolEvents[1]).toEqual({
         type: 'tool_result', id: read.id, output: '工具调用已完成', isError: false,
       });
-      expect(events[3]).toEqual({
+      expect(toolEvents[3]).toEqual({
         type: 'tool_result', id: other.id, output: '工具调用失败', isError: true,
       });
       expect(JSON.stringify(events)).not.toContain('private');
@@ -84,7 +99,7 @@ describe('native Antigravity ACP', () => {
       if (ending === 'complete') await h.finishPrompt();
       else await run.stop();
       await drain;
-      expect(events.slice(4)).toEqual(ending === 'complete' ? [
+      expect(events.slice(7)).toEqual(ending === 'complete' ? [
         { type: 'system', sessionId: 'agy-new', model: 'gemini-4-neon' },
         { type: 'final_text', content: 'test reply' },
         { type: 'done', sessionId: 'agy-new', terminationReason: 'normal' },
@@ -95,6 +110,17 @@ describe('native Antigravity ACP', () => {
       await run.stop();
       await drain;
     }
+  });
+
+  it('explains a stale unsupported Carbon effort without starting inference', async () => {
+    const h = await fixture();
+    const result = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-carbon',
+      reasoningEffort: 'xhigh', prompt: 'do not send', sandbox: 'danger-full-access' }));
+    expect(result).toEqual([expect.objectContaining({
+      type: 'error', code: 'agy_effort_unsupported',
+      message: expect.stringContaining('可选档位：low、medium、high'),
+    })]);
+    expect((await h.calls()).map(c => c.method)).not.toContain('session/prompt');
   });
 
   it('attaches repository memory only in its configured workspace, including on resume', async () => {
@@ -138,12 +164,13 @@ const log = ${JSON.stringify(log)};
 const capture = v => appendFileSync(log, JSON.stringify(v) + '\\n');
 capture({ argv: process.argv.slice(2) });
 const pick = (id, currentValue, values) => ({ id, type: 'select', currentValue, options: values.map(value => ({ value })) });
-let model = 'gemini-4-carbon';
+let model = 'gemini-4-neon';
 let thought = 'low';
 let mode = 'plan';
 const options = () => [
-  pick('model', model, ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gpt-only']),
-  pick('thought_level', thought, ['low', 'high']),
+  pick('model', model, ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-4-neon', 'claude-opus-5-5', 'gpt-only']),
+  ['claude-opus-5-5', 'gemini-4-carbon'].includes(model) ? pick('thought_level', 'high', ['low', 'medium', 'high'])
+    : pick('thought_level', thought, ['low', 'high', 'xhigh']),
   pick('mode', mode, ['default', 'plan']),
 ];
 const emit = body => console.log(JSON.stringify({ jsonrpc: '2.0', ...body }));

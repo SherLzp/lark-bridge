@@ -10,7 +10,7 @@ import type { AgentModelChoice } from './models';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from './lark-channel-env';
 import { StdioRpc, rpcObject, type RpcObject } from './stdio-rpc';
 
-const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'];
+const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
 const TURN_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_PROGRESS_TOOLS = 128;
@@ -27,7 +27,7 @@ function progressToolName(kind: unknown): string {
 }
 
 export function isAgyModel(model: unknown): model is string {
-  return typeof model === 'string' && GEMINI_MODELS.includes(model);
+  return typeof model === 'string' && AGY_MODELS.includes(model);
 }
 
 export function allowsAgy(profile: ProfileConfig): boolean {
@@ -80,18 +80,23 @@ export async function listAgyModels(binary = 'agy'): Promise<AgentModelChoice[]>
     rpc = new StdioRpc(binary, BASE_ARGS, { cwd, env: agyProcessEnv() });
     const capabilities = await initialize(rpc);
     if (!capabilities.resume || !capabilities.close) throw new Error('ACP resume and close required');
-    const state = await rpc.request('session/new', { cwd, mcpServers: [] });
+    let state = await rpc.request('session/new', { cwd, mcpServers: [] });
+    const sessionId = nativeId(state.sessionId);
+    state = await select(rpc, state, sessionId, 'mode', 'default');
     const supported = values(option(state, 'model'));
-    const thought = option(state, 'thought_level');
-    const efforts = values(thought);
-    const defaultEffort = thought.currentValue;
-    if (typeof defaultEffort !== 'string' || !efforts.includes(defaultEffort)) {
-      throw new Error('Invalid ACP thinking options');
+    const models: AgentModelChoice[] = [];
+    for (const model of AGY_MODELS) {
+      if (!supported.includes(model)) continue;
+      state = await select(rpc, state, sessionId, 'model', model);
+      const thought = option(state, 'thought_level');
+      const efforts = values(thought);
+      const defaultEffort = thought.currentValue;
+      if (typeof defaultEffort === 'string' && efforts.includes(defaultEffort)) {
+        models.push({ model, modelProvider: 'agy', efforts, defaultEffort });
+      }
     }
-    await rpc.request('session/close', { sessionId: nativeId(state.sessionId) }, 5_000);
-    return GEMINI_MODELS.filter(model => supported.includes(model)).map(model => ({
-      model, modelProvider: 'agy', efforts, defaultEffort,
-    }));
+    await rpc.request('session/close', { sessionId }, 5_000);
+    return models;
   } finally {
     rpc?.close();
     await rpc?.exited;
@@ -124,7 +129,7 @@ export class AgyAdapter implements AgentAdapter {
   run(opts: AgentRunOptions): AgentRun {
     if (!opts.cwd || !isAgyModel(opts.model) || opts.sandbox !== 'danger-full-access'
       || opts.threadId || opts.forkSession || opts.images?.length || opts.modelProvider || opts.serviceTier) {
-      throw new Error('AGY requires a verified full-access IM workspace and an eligible Gemini model');
+      throw new Error('AGY requires a verified full-access IM workspace and an eligible native model');
     }
     const { cwd, model } = opts;
     const memory = this.config.memory?.();
@@ -138,6 +143,7 @@ export class AgyAdapter implements AgentAdapter {
     let stopping = false;
     let answer = '';
     let stage = '启动';
+    let reportedToolResult = false;
     const events = new Readable({ objectMode: true, read() {} });
     const publish = (event: AgentEvent) => events.push(event);
     const tools = new Map<string, { id: string; finished: boolean }>();
@@ -160,6 +166,7 @@ export class AgyAdapter implements AgentAdapter {
           tool = { id: `agy-tool-${tools.size + 1}`, finished: false };
           tools.set(callId, tool);
           // Only the category and status belong on the shared chat's progress card.
+          if (tools.size === 1) publish({ type: 'progress', delta: 'AGY 正在执行任务步骤。' });
           publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
         }
         if (!tool || tool.finished || (update.status !== 'completed' && update.status !== 'failed')) return;
@@ -167,6 +174,10 @@ export class AgyAdapter implements AgentAdapter {
         const failed = update.status === 'failed';
         publish({ type: 'tool_result', id: tool.id, isError: failed,
           output: failed ? '工具调用失败' : '工具调用已完成' });
+        if (!reportedToolResult) {
+          reportedToolResult = true;
+          publish({ type: 'progress', delta: '已收到步骤结果，AGY 继续处理。' });
+        }
       });
 
     const waitForExit = (timeoutMs: number) => Promise.race([
@@ -197,7 +208,17 @@ export class AgyAdapter implements AgentAdapter {
         stage = '设置模型';
         let active = await select(rpc, state, sessionId, 'mode', 'default');
         active = await select(rpc, active, sessionId, 'model', model);
-        if (opts.reasoningEffort) active = await select(rpc, active, sessionId, 'thought_level', opts.reasoningEffort);
+        if (opts.reasoningEffort) {
+          const efforts = values(option(active, 'thought_level'));
+          if (!efforts.includes(opts.reasoningEffort)) {
+            const requested = /^[a-z0-9-]{1,80}$/.test(opts.reasoningEffort) ? ` \`${opts.reasoningEffort}\`` : '当前档位';
+            const available = efforts.length ? `可选档位：${efforts.slice(0, 8).join('、')}。` : '';
+            publish({ type: 'error', code: 'agy_effort_unsupported', terminationReason: 'failed',
+              message: `\`${model}\` 不支持${requested}。${available}请用 \`/model\` 重新选择。本次未切回 Codex。` });
+            return;
+          }
+          active = await select(rpc, active, sessionId, 'thought_level', opts.reasoningEffort);
+        }
         if (option(active, 'model').currentValue !== model || option(active, 'mode').currentValue !== 'default'
           || (opts.reasoningEffort && option(active, 'thought_level').currentValue !== opts.reasoningEffort)) {
           throw new Error('ACP selection changed');
@@ -205,6 +226,7 @@ export class AgyAdapter implements AgentAdapter {
         stage = '执行请求';
         if (stopping) throw new Error('AGY cancelled');
         prompting = true;
+        publish({ type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' });
         const response = await rpc.request('session/prompt', {
           sessionId, prompt: [{ type: 'text', text: opts.prompt }],
         }, TURN_TIMEOUT_MS);

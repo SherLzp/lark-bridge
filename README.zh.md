@@ -198,8 +198,9 @@ Codex 明确标记的 commentary（完整阶段进展、确认问题）会独立
 ### 原生 AGY 和剩余额度
 
 在全权限 Codex profile 里，如果本机已登录的 AGY 提供相应模型，管理员可从
-`/model` 选择 `gemini-4-hydrogen`、`gemini-4-neon` 或 `gemini-4-carbon`。
-例如 `/model gemini-4-neon low`。选 GPT 或发 `/model default` 切回 Codex。
+`/model` 选择 `gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon` 或 `claude-opus-5-5`。
+列表显示各模型实际支持的思考档位，例如 `/model claude-opus-5-5 high`。
+选 GPT 或发 `/model default` 切回 Codex。
 仅影响本群或私聊下一次 IM 运行，不打断正在跑的任务，不影响会议、任务或调度。
 
 Bridge 通过 [官方 ACP](https://antigravity.google/docs/ide/extensions/acp/#other-clients)
@@ -208,7 +209,7 @@ Bridge 通过 [官方 ACP](https://antigravity.google/docs/ide/extensions/acp/#o
 加 `--dangerously-skip-permissions` 自动批准工具操作。不放宽受限 profile 的权限；
 AGY 运行失败不会自动切回 Codex。
 
-开启工具调用显示后，飞书进度面板会实时显示 AGY 调用的工具类型，以及完成或失败状态。
+飞书进度面板会实时显示 AGY 工具的类型和完成状态。关闭工具明细时，仍显示简短阶段进度。
 不显示内部思考、工具参数或输出；最终答复仍在整轮结束后单独发送。
 
 本机管理员可在 Codex profile 中设置

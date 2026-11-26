@@ -188,8 +188,9 @@ Operator-owned `preferences.chatModelOverrides[chat_id]` selects `model`, `model
 ### Native Antigravity and account quotas
 
 On a full-access Codex profile, an admin can select `gemini-4-hydrogen`,
-`gemini-4-neon`, or `gemini-4-carbon` if the locally installed and signed-in
-Antigravity CLI advertises them. For example, use `/model gemini-4-neon low`.
+`gemini-4-neon`, `gemini-4-carbon`, or `claude-opus-5-5` if the locally installed
+and signed-in Antigravity CLI advertises the model. `/model` shows the efforts
+each model actually supports. For example, use `/model claude-opus-5-5 high`.
 Selecting a GPT model or using `/model default` returns to Codex. This changes
 the executor for new IM turns in this chat, not for a turn already in progress,
 a meeting, a task, or a scheduled run.
@@ -202,9 +203,10 @@ sandbox enabled and uses its native automatic tool approval option
 policy. A restricted profile cannot enable this route, and AGY errors do not
 fall back to Codex.
 
-With tool calls enabled, the Lark progress panel shows AGY tool categories and
-completion states while the turn runs. It does not show native reasoning, tool
-arguments, or tool output. The final answer still goes out once, at the end.
+The Lark progress panel shows AGY tool categories and completion states while
+the turn runs, or short progress updates when tool calls are hidden. It does not
+show native reasoning, tool arguments, or tool output. The final answer still
+goes out once, at the end.
 
 To let AGY consult an existing Obsidian vault, the local operator can set
 `agyMemory: { "workspace": "/absolute/workspace", "vault": "docs" }` on the

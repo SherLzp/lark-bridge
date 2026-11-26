@@ -29,7 +29,7 @@ import { startChannel } from '../../../src/bot/channel';
 const CHAT = 'oc_agy_test';
 const ADMIN = 'ou_agy_admin';
 const TOPIC = 'omt_test_topic';
-const GEMINI = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'];
+const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -50,19 +50,19 @@ describe('native AGY model switch in the IM bridge', () => {
     await h.turn('Start this topic', 'Codex decision');
     const original = h.bound('codex');
 
-    await h.command('/model gemini-4-neon low', '原生 AGY');
+    await h.command('/model claude-opus-5-5 low', '原生 AGY');
     await h.command('not an admin request', '只有机器人所有者和管理员', { senderId: 'ou_guest' });
     expect(agent.runOptions).toHaveLength(0);
 
     await h.turn('Continue the decision', 'AGY checkpoint');
-    expect(agent.runOptions[0]).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'low' });
+    expect(agent.runOptions[0]).toMatchObject({ cwd: h.workspace, model: 'claude-opus-5-5', reasoningEffort: 'low' });
     expect(agent.runOptions[0]?.threadId).toBeUndefined();
     expect(agent.runOptions[0]?.prompt).toContain('prior topic decision');
     expect(agent.runOptions[0]?.prompt).not.toMatch(/NEVER-TRANSFER|adjacent topic|file_key/);
     expect(h.bound('agy')?.sessionId).toBe('native-agy');
 
     await h.turn('Continue on AGY', 'AGY reply two');
-    expect(agent.runOptions[1]).toMatchObject({ sessionId: 'native-agy' });
+    expect(agent.runOptions[1]).toMatchObject({ cwd: h.workspace, sessionId: 'native-agy' });
     expect(agent.runOptions[1]?.prompt).not.toContain('prior topic decision');
 
     await h.command('/model gpt-fixture', 'gpt-fixture');
@@ -135,12 +135,12 @@ describe('native AGY model switch in the IM bridge', () => {
 
   // Opt in to billed native inference. Only Lark transport is simulated; no
   // history, configuration files or users from the running service are used.
-  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('switches real Codex → all three native Gemini models → real Codex', async () => {
+  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('switches real Codex → native Gemini and Opus models → real Codex', async () => {
     const h = await harness({ native: true });
     const initial = 'cedar-' + randomUUID().slice(0, 8);
     const later = 'elm-' + randomUUID().slice(0, 8);
     await h.command('/model', 'gemini-4-carbon');
-    for (const id of GEMINI) expect(h.lastReply()).toContain(id);
+    for (const id of AGY_MODELS) expect(h.lastReply()).toContain(id);
     await h.command('/usage', 'Gemini 周额度');
     expect(h.lastReply()).toMatch(/Codex[^\n]*\n- Codex.*剩余 \d+%/);
     expect(h.lastReply()).not.toContain('查询失败');
@@ -155,7 +155,7 @@ describe('native AGY model switch in the IM bridge', () => {
     expect(agyId).toBeTruthy();
     expect(agyId).not.toBe(codexId);
 
-    for (const model of GEMINI.slice(1)) {
+    for (const model of AGY_MODELS.slice(1)) {
       await h.command('/model ' + model + ' low', '原生 AGY');
       await h.turn('What was the elm code from earlier? Reply with only the code, no tools.', later);
       expect(h.bound('agy')?.sessionId).toBe(agyId);
@@ -215,7 +215,7 @@ async function harness(opts: {
   const codex = opts.codex ?? new CodexAppServerAdapter({
     binary, profileStateDir: paths.profileDir, inheritCodexHome: true, reasoningSummary: 'none',
   });
-  if (!opts.native) vi.spyOn(agy, 'listAgyModels').mockResolvedValue(GEMINI.map(model => ({
+  if (!opts.native) vi.spyOn(agy, 'listAgyModels').mockResolvedValue(AGY_MODELS.map(model => ({
     model, modelProvider: 'agy', defaultEffort: 'high', efforts: ['low', 'high'],
   })));
   const handlers = {} as HandlerMap;

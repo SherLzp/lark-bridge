@@ -222,6 +222,29 @@ describe('/model command', () => {
 });
 
 describe('native AGY routes', () => {
+  it('lists each native model’s efforts, rejects Carbon xhigh, and selects Opus through AGY', async () => {
+    vi.spyOn(agy, 'listAgyModels').mockResolvedValue([
+      { model: 'claude-opus-5-5', modelProvider: 'agy', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      { model: 'gemini-4-carbon', modelProvider: 'agy', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+      { model: 'gemini-4-neon', modelProvider: 'agy', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+    ]);
+    const h = await createHarness();
+    const before = await readRoot(h.rootDir);
+    await h.command('/model');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({
+      markdown: expect.stringContaining('claude-opus-5-5`（AGY）：low / medium / high（默认 high）'),
+    });
+    await h.command('/model gemini-4-carbon xhigh');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('不支持思考程度') });
+    expect(await readRoot(h.rootDir)).toEqual(before);
+    await h.command('/model claude-opus-5-5 xhigh');
+    expect(await readRoot(h.rootDir)).toEqual(before);
+    await h.command('/model claude-opus-5-5');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ markdown: expect.stringContaining('原生 AGY') });
+    expect((await readRoot(h.rootDir)).profiles.codex?.preferences.chatAgyModels?.[CHAT_ID])
+      .toEqual({ model: 'claude-opus-5-5', reasoningEffort: 'high' });
+  });
+
   it('switches Gemini to AGY and GPT back to Codex without overwriting the scheduled Codex route', async () => {
     vi.spyOn(agy, 'listAgyModels').mockResolvedValue([
       { model: 'gemini-4-neon', modelProvider: 'agy', efforts: ['low', 'high'], defaultEffort: 'high' },

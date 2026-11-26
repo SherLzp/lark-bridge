@@ -133,7 +133,7 @@ export interface AppPreferences {
     reasoningEffort?: string;
     modelCatalog?: string;
   }>;
-  /** Native Gemini executor for IM only; leaves other Codex callers unchanged. */
+  /** Native Antigravity executor for IM only; leaves other Codex callers unchanged. */
   chatAgyModels?: Record<string, AgyModelSelection>;
   /** Explicit Codex speed per chat. 'default' disables acceleration even on a resumed thread. */
   chatServiceTiers?: Record<string, CodexServiceTier>;

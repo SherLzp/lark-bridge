@@ -70,6 +70,27 @@ describe('COT event mapping', () => {
     expect(client.events.some(e=>e.event_type.startsWith('TOOL_CALL'))).toBe(false);
   });
 
+  it('shows public AGY progress without turning on hidden tool details', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',
+      runId: 'agy-public-progress', scope: 'oc_chat', inputPreview: 'run' });
+    await publisher.start();
+    await consumeCotEvents(iterate([
+      { type: 'progress', delta: 'AGY 正在执行任务步骤。' },
+      { type: 'tool_use', id: 'a', name: 'Read', input: { file_path: 'private-path' } },
+      { type: 'tool_result', id: 'a', output: 'private-output', isError: false },
+      { type: 'progress', delta: '已收到步骤结果，AGY 继续处理。' },
+      { type: 'final_text', content: 'separate final answer' },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed', showTools: false });
+    const deltas = client.events.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT')
+      .map(e => JSON.parse(e.content).delta).join('');
+    expect(deltas).toContain('AGY 正在执行任务步骤。');
+    expect(deltas).toContain('已收到步骤结果，AGY 继续处理。');
+    expect(client.events.some(e => e.event_type.startsWith('TOOL_CALL'))).toBe(false);
+    expect(JSON.stringify(client.events)).not.toMatch(/private-path|private-output|separate final answer/);
+  });
+
   it('does not call an ended stream a completed task without a terminal event', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({client,chatId:'oc_chat',originMessageId:'om_origin',

@@ -198,7 +198,7 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/task [status]` `/task stop <GUID>` — 管理员查看或中断飞书任务运行',
         '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',
         '- `/timeout comment:<scopeHash> N` — 管理员设置云文档评论任务探活',
-        '- `/model` — 查看可用模型；选 Gemini 用原生 AGY，选 GPT 或发 `/model default` 切回 Codex',
+        '- `/model`：查看可用模型。带 AGY 标记的模型用原生 AGY；选 GPT 或发 `/model default` 切回 Codex',
         '- `/Fast` / `/Ultra Fast` — 管理员切换本对话的 Codex 速度，再发同一命令关闭',
         '- `/ps` — 列出本机所有 bot,标识当前正在回复的那个',
         '- `/exit <id|#>` — 关掉指定 bot(用 `/ps` 看 id/序号)',
