@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from './types';
 import type { AgentModelChoice } from './models';
-import { AgyPanelActivity } from './agy-panel-activity';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from './lark-channel-env';
 import { StdioRpc, rpcObject, type RpcObject } from './stdio-rpc';
 
@@ -19,10 +18,11 @@ const PROGRESS_SERVER = 'lark-bridge-progress';
 const PROGRESS_TOOL = `mcp_${PROGRESS_SERVER}_report_progress`;
 const ACTIVITY_TOOL = `mcp_${PROGRESS_SERVER}_report_activity`;
 const MAX_MILESTONES = 3;
-const MAX_ACTIVITY_TITLES = 12;
-const PROGRESS_INSTRUCTION = '飞书过程面板用 report_activity 显示当前在做什么，只发简短的动作标题，例如“对照两份台账”或“核验修复结果”。'
-  + '多阶段任务确定第一项实际工作后，在开始第一批工具操作前报首个标题；转入不同阶段时再报，不等最终答案，也不逐工具播报。短任务无需加标题。'
-  + '用户补充后，仅在实际工作方向改变时更新标题。标题只进面板，不是群消息；不要用“处理中”代替具体动作。'
+const MAX_ACTIVITY_NOTES = 24;
+const PROGRESS_INSTRUCTION = '飞书过程面板使用 report_activity，写给用户看。让用户能据此判断方向对不对：title 说当前在核对什么，detail 用一句话说证据、判断变化或下一步要证实的问题。用用户的语言。'
+  + '多阶段任务必须随工作推进更新面板：第一批实质工作之前说明要核对的点；拿到第一项有意义的证据后，先报告发现与下一步再继续。'
+  + '随后每当新证据改变判断、进入下一项独立验证、核验通过或失败且工作还在继续时，再报一条。不要把这些说明攒到收尾，不要用一条笼统的计划覆盖整轮。'
+  + '只说已确认的证据，并区分还要验证的事；不列工具次数、原命令或逐步日志。短问答不必发，重复信息也不发。过程说明只进面板。'
   + '\n需要在任务结束前告诉用户关键进展时，调用 report_progress，用对方的语言写一两句，Bridge 会回复到原会话。'
   + '只在有改变后续方向的发现、完成有意义的阶段、或遇到需要用户知道或决定的阻塞时发。短任务、例行工具动作、重复信息不发。'
   + '发送前按工作区的文案要求复核实际文字。只写适合发回当前会话的内容，不发思考原文、命令参数、工具输出、私密信息或最终答案。'
@@ -54,12 +54,13 @@ function progressToolName(kind: unknown): string {
   }
 }
 
-type AgyPublication = { name: typeof PROGRESS_TOOL | typeof ACTIVITY_TOOL; text?: string };
+type AgyPublication = { name: typeof PROGRESS_TOOL | typeof ACTIVITY_TOOL; text?: string; detail?: string };
 function publicTool(update: RpcObject): AgyPublication | undefined {
-  if (update.name === PROGRESS_TOOL || update.name === ACTIVITY_TOOL) {
+  if (update.name === PROGRESS_TOOL) return { name: update.name, text: publicLine(rpcObject(update.rawInput).message, 400) };
+  if (update.name === ACTIVITY_TOOL) {
     const input = rpcObject(update.rawInput);
-    return { name: update.name, text: update.name === ACTIVITY_TOOL
-      ? publicLine(input.title, 80) : publicLine(input.message, 400) };
+    const detail = publicLine(input.detail, 145);
+    return { name: update.name, text: input.detail === undefined || detail ? publicLine(input.title, 80) : undefined, detail };
   }
 }
 
@@ -191,10 +192,9 @@ export class AgyAdapter implements AgentAdapter {
     let stage = '启动';
     const events = new Readable({ objectMode: true, read() {} });
     const publish = (event: AgentEvent) => events.push(event);
-    const panelActivity = new AgyPanelActivity(publish);
-    const tools = new Map<string, { id?: string; category?: string; finished: boolean; publication?: AgyPublication }>();
+    const tools = new Map<string, { id?: string; finished: boolean; publication?: AgyPublication }>();
     const milestones = new Set<string>();
-    const activityTitles = new Set<string>();
+    const activities = new Set<string>();
     const settleFollowUp = (sent: boolean): void => {
       const request = followUp;
       followUp = undefined;
@@ -226,16 +226,13 @@ export class AgyAdapter implements AgentAdapter {
         let tool = tools.get(callId);
         if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
           const publication = publicTool(update);
-          const category = publication ? undefined : progressToolName(update.kind);
           tool = {
             id: !publication && toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined,
-            category,
             finished: false,
             publication,
           };
           tools.set(callId, tool);
-          if (category) panelActivity.started(category);
-          if (tool.id && category) publish({ type: 'tool_use', id: tool.id, name: category, input: undefined });
+          if (tool.id) publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
         }
         if (!tool) {
           if (!finished) unknownToolState = true;
@@ -245,23 +242,25 @@ export class AgyAdapter implements AgentAdapter {
         tool.finished = true;
         const failed = update.status === 'failed';
         if (tool.publication) {
-          const { name, text } = tool.publication;
+          const { name, text, detail } = tool.publication;
           // Only successfully completed, explicit public-output tools can
           // supply prose. Never convert agent_thought_chunk into panel text.
           if (failed || !text || (update.name !== undefined && update.name !== name)) return;
-          const key = text.replace(/\s+/gu, ' ');
           if (name === ACTIVITY_TOOL) {
-            if (activityTitles.size < MAX_ACTIVITY_TITLES && !activityTitles.has(key)) {
-              activityTitles.add(key);
-              panelActivity.authored(text);
+            const key = JSON.stringify([text.replace(/\s+/gu, ' '), detail?.replace(/\s+/gu, ' ')]);
+            if (activities.size < MAX_ACTIVITY_NOTES && !activities.has(key)) {
+              activities.add(key);
+              publish({ type: 'activity', title: text, source: 'agent', ...(detail ? { detail } : {}) });
             }
-          } else if (milestones.size < MAX_MILESTONES && !milestones.has(key)) {
-            milestones.add(key);
-            publish({ type: 'text', delta: `${text}\n\n`, progressId: `agy-milestone-${milestones.size}` });
+          } else {
+            const key = text.replace(/\s+/gu, ' ');
+            if (milestones.size < MAX_MILESTONES && !milestones.has(key)) {
+              milestones.add(key);
+              publish({ type: 'text', delta: `${text}\n\n`, progressId: `agy-milestone-${milestones.size}` });
+            }
           }
           return;
         }
-        if (tool.category) panelActivity.finished(tool.category, failed);
         if (tool.id) publish({ type: 'tool_result', id: tool.id, isError: failed,
           output: failed ? '工具调用失败' : '工具调用已完成' });
       });
@@ -291,7 +290,6 @@ export class AgyAdapter implements AgentAdapter {
     const stop = async () => {
       if (!stopping) {
         stopping = true;
-        panelActivity.resetTurn();
         settleFollowUp(false);
         if (prompting && sessionId) {
           if (!cancelRequested) rpc.notify('session/cancel', { sessionId });
@@ -352,7 +350,6 @@ export class AgyAdapter implements AgentAdapter {
             publish({ type: 'progress', delta: '补充已交给同一个 AGY 会话。' });
           } : undefined);
           prompting = false;
-          panelActivity.resetTurn();
           if (stopping) throw new Error('AGY cancelled');
           const ended = response.stopReason === 'end_turn';
           // If cancel raced a natural end, do not let that notification hit a new prompt.
@@ -374,7 +371,6 @@ export class AgyAdapter implements AgentAdapter {
         publish({ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed', message });
       } finally {
         accepting = false;
-        panelActivity.resetTurn();
         settleFollowUp(false);
         rpc.close();
         events.push(null);

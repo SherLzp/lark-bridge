@@ -86,8 +86,8 @@ describe('native Antigravity ACP', () => {
       expect(events.filter(e => e.type === 'final_text')).toEqual([{ type: 'final_text', content: 'test reply' }]);
       expect(events.filter(e => e.type === 'tool_use')).toHaveLength(1);
       expect(events.filter(e => e.type === 'activity')).toEqual([
-        { type: 'activity', title: 'Checking date records', source: 'agent' },
-        { type: 'activity', title: 'Verifying the replacement record', source: 'agent' },
+        { type: 'activity', title: 'Checking date records', source: 'agent', detail: 'Compare the reporting periods before reconciling totals.' },
+        { type: 'activity', title: 'Checking date records', source: 'agent', detail: 'The periods disagree, so check which version was replaced.' },
       ]);
       expect(JSON.stringify(events)).not.toMatch(/private|another group|fourth milestone/);
       const calls = await h.calls();
@@ -100,7 +100,7 @@ describe('native Antigravity ACP', () => {
     }
   });
 
-  it('keeps coalescing real tool activity after the first authored heading', async () => {
+  it('does not add tool counts between the model’s public progress notes', async () => {
     const h = await fixture('rolling-activity');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const run = h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
@@ -114,15 +114,13 @@ describe('native Antigravity ACP', () => {
       await vi.waitFor(() => expect(events.filter(e => e.type === 'tool_result')).toHaveLength(2));
       expect(titles()).toEqual(['Checking date records']);
       await vi.advanceTimersByTimeAsync(13_000);
-      expect(titles()).toEqual(['Checking date records', '已完成：读取文件 2 次']);
+      expect(titles()).toEqual(['Checking date records']);
 
       await h.finishTool();
       await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use' && e.name === '执行命令')).toBe(true));
       await vi.advanceTimersByTimeAsync(13_000);
-      expect(titles().at(-1)).toBe('进行中：执行命令 1 次');
-      const afterStart = titles();
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(titles()).toEqual(afterStart);
+      expect(titles()).toEqual(['Checking date records']);
       expect(events.some(e => e.type === 'text' || e.type === 'final_text')).toBe(false);
       expect(JSON.stringify(events)).not.toContain('private');
     } finally {
@@ -133,7 +131,7 @@ describe('native Antigravity ACP', () => {
   });
 
   // Billed native inference, with isolated input files and a synthetic Lark sink.
-  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('shows authored and tool headings plus a separate chat milestone during native AGY work', async () => {
+  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('shows actual findings and next checks during native AGY work without tool counters', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'bridge-acp-milestone-'));
     dirs.push(cwd);
     await writeFile(join(cwd, 'plan.txt'), 'Opening count: 36\n');
@@ -194,10 +192,10 @@ describe('native Antigravity ACP', () => {
       expect(replies).toHaveLength(1);
       expect(replies[0]).toContain('36');
       expect(replies[0]).toContain('34');
-      expect(headings.length).toBeGreaterThan(0);
-      expect(toolHeadings.length).toBeGreaterThan(0);
+      expect(headings.length).toBeGreaterThanOrEqual(3);
+      expect(headings.some(note => note.includes('36') && note.includes('34'))).toBe(true);
+      expect(toolHeadings).toEqual([]);
       expect(order.indexOf('heading')).toBeLessThan(order.indexOf('final'));
-      expect(order.indexOf('tool-heading')).toBeLessThan(order.indexOf('final'));
       expect(order.indexOf('commentary')).toBeLessThan(order.indexOf('final'));
       expect(headings.every(heading => !replies.some(reply => heading.includes(reply)))).toBe(true);
     } finally {
@@ -237,15 +235,13 @@ describe('native Antigravity ACP', () => {
     })();
     try {
       // The ACP prompt stays open until the test explicitly completes or cancels it.
-      await vi.waitFor(() => expect(events).toHaveLength(6), { timeout: 2_000 });
+      await vi.waitFor(() => expect(events).toHaveLength(5), { timeout: 2_000 });
       const toolEvents = events.filter(event => event.type === 'tool_use' || event.type === 'tool_result');
       const [read, , other] = toolEvents;
       expect(events.filter(event => event.type === 'progress')).toEqual([
         { type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' },
       ]);
-      expect(events.filter(event => event.type === 'activity')).toEqual([
-        { type: 'activity', title: '已完成：读取文件 1 次；失败：Antigravity 工具 1 次', source: 'tool' },
-      ]);
+      expect(events.filter(event => event.type === 'activity')).toEqual([]);
       expect(read).toMatchObject({ type: 'tool_use', name: '读取文件', input: undefined });
       expect(other).toMatchObject({ type: 'tool_use', name: 'Antigravity 工具', input: undefined });
       if (read?.type !== 'tool_use' || other?.type !== 'tool_use') throw new Error('Expected tool starts');
@@ -261,7 +257,7 @@ describe('native Antigravity ACP', () => {
       if (ending === 'complete') await h.finishPrompt();
       else await run.stop();
       await drain;
-      expect(events.slice(6)).toEqual(ending === 'complete' ? [
+      expect(events.slice(5)).toEqual(ending === 'complete' ? [
         { type: 'system', sessionId: 'agy-new', model: 'gemini-4-neon' },
         { type: 'final_text', content: 'test reply' },
         { type: 'done', sessionId: 'agy-new', terminationReason: 'normal' },
@@ -464,18 +460,19 @@ createInterface({ input: process.stdin }).on('line', line => {
       return;
     }
     if (fault === 'progress' || fault === 'commentary') {
-      const activity = (sessionId, toolCallId, title, status = 'completed') => {
+      const activity = (sessionId, toolCallId, title, detail, status = 'completed') => {
         const event = { toolCallId, name: 'mcp_lark-bridge-progress_report_activity', kind: 'other',
-          title: 'private native title', rawInput: { title, toolSummary: 'private summary' } };
+          title: 'private native title', rawInput: { title, detail, toolSummary: 'private summary' } };
         update(sessionId, { ...event, status: 'in_progress', sessionUpdate: 'tool_call' });
         update(sessionId, { ...event, status, sessionUpdate: 'tool_call_update' });
       };
       if (fault === 'commentary') {
         activity('other-session', 'wrong-activity-scope', 'another group');
-        activity(params.sessionId, 'failed-activity', 'private failed activity', 'failed');
+        activity(params.sessionId, 'failed-activity', 'private failed activity', undefined, 'failed');
         activity(params.sessionId, 'oversized-activity', 'private '.repeat(24));
-        activity(params.sessionId, 'early-activity', 'Checking date records');
-        activity(params.sessionId, 'duplicate-activity', ' Checking date records ');
+        activity(params.sessionId, 'invalid-detail', 'private title', 'private first line\\nprivate second line');
+        activity(params.sessionId, 'early-activity', 'Checking date records', 'Compare the reporting periods before reconciling totals.');
+        activity(params.sessionId, 'duplicate-activity', ' Checking date records ', ' Compare the reporting periods before reconciling totals. ');
       }
       const read = { sessionUpdate: 'tool_call', toolCallId: 'private-id', kind: 'read',
         status: 'in_progress', title: 'private title', rawInput: { path: 'private path' } };
@@ -490,7 +487,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (fault === 'progress') {
         update(params.sessionId, { ...read, toolCallId: 'tool-2', kind: 'private kind', status: 'failed' });
       } else {
-        activity(params.sessionId, 'second-activity', 'Verifying the replacement record');
+        activity(params.sessionId, 'second-activity', 'Checking date records', 'The periods disagree, so check which version was replaced.');
         const name = 'mcp_lark-bridge-progress_report_progress';
         const report = (sessionId, toolCallId, message, status = 'completed') => {
           const event = { toolCallId, name, kind: 'other', title: 'private title',

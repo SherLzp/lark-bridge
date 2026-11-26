@@ -2,19 +2,23 @@ import { createInterface } from 'node:readline';
 
 const definitions = [
   { name: 'report_activity', field: 'title', max: 80,
-    description: 'Give the current work phase a concrete short heading in the process panel only. '
-      + 'Use it before starting the first substantial stage of multi-stage work and when the work focus changes. '
-      + 'No internal reasoning, paths, commands, data, or routine per-tool announcements.' },
+    detail: { type: 'string', minLength: 1, maxLength: 145,
+      description: 'One public sentence with what the evidence showed, what changed, or what you will verify next.' },
+    description: 'Send a public progress note to the process panel only, not the chat. '
+      + 'During multi-stage work use it at the start, after the first useful finding, and at each meaningful change of evidence or verification stage. '
+      + 'Do not leave one broad opening note for the whole run. Use title and detail, skip routine tool counts, and never send private reasoning or raw tool data.' },
   { name: 'report_progress', field: 'message', max: 400,
     description: 'Submit one short user-facing chat update for a material finding, completed milestone, or decision/blocker. '
       + 'Skip routine steps and repeated updates. Never send private reasoning, raw tool data, or the final answer here.' },
 ];
-const tools = definitions.map(({ name, description, field, max }) => ({
+const tools = definitions.map(({ name, description, field, max, detail }) => ({
   name, description, inputSchema: {
     type: 'object', required: [field], additionalProperties: false,
-    properties: { [field]: { type: 'string', minLength: 1, maxLength: max } },
+    properties: { [field]: { type: 'string', minLength: 1, maxLength: max }, ...(detail ? { detail } : {}) },
   },
 }));
+const validLine = (value, max) => typeof value === 'string' && value.length <= max
+  && value.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(value.trim());
 
 // No Lark client, recipient, or account access. The active ACP adapter turns a
 // successful call into a panel heading or a separate milestone reply.
@@ -36,9 +40,9 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     case 'tools/list': reply({ result: { tools } }); break;
     case 'tools/call': {
       const intent = definitions.find(tool => tool.name === params?.name);
-      const message = intent && params?.arguments?.[intent.field];
-      const accepted = intent && typeof message === 'string' && message.length <= intent.max
-        && message.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(message.trim());
+      const args = params?.arguments;
+      const accepted = intent && validLine(args?.[intent.field], intent.max)
+        && (args?.detail === undefined || (intent.detail && validLine(args.detail, intent.detail.maxLength)));
       reply({ result: { ...(!accepted ? { isError: true } : {}), content: [{
         type: 'text', text: accepted ? 'Progress submitted locally; delivery has not been confirmed.'
           : 'Expected one short single-line title or progress message.',

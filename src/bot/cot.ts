@@ -618,11 +618,12 @@ export async function consumeCotEvents(
         continue;
       }
       if (evt.type === 'text' || evt.type === 'activity') {
-        // A panel-only heading is its own complete block, separate from
+        // A panel-only note is its own complete block, separate from
         // commentary and from tools even when detailed display is disabled.
         if (evt.type === 'activity') closeTextIfNeeded();
         const delta = evt.type === 'activity'
-          ? `**${maskEmails(evt.title).replace(/[\\*_`[\]<>]/gu, '\\$&')}**\n` : evt.delta;
+          ? `${maskEmails([evt.title, evt.detail].filter(Boolean).join('\n')).replace(/[\\*_`[\]<>]/gu, '\\$&')}\n`
+          : evt.delta;
         latestProgress = ((textMessageOpen ? latestProgress : '') + delta).slice(-1500);
         opts.onStatus?.(`执行中。\n\n${latestProgress}`);
         closeReasoningIfNeeded();

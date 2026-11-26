@@ -79,11 +79,11 @@ describe('COT event mapping', () => {
     const hold = new Promise<void>(release => { resolve = release; });
     async function* stream(): AsyncIterable<AgentEvent> {
       yield { type: 'progress', delta: 'AGY 会话已就绪。' };
-      yield { type: 'activity', title: '核对两份账目', source: 'agent' };
+      yield { type: 'activity', title: '核对两份账目', detail: '先对照同一期间的记录，避免把跨期差异算进去。', source: 'agent' };
       yield { type: 'tool_use', id: 'a', name: 'Read', input: { file_path: 'private-path' } };
       yield { type: 'tool_result', id: 'a', output: 'private-output', isError: false };
       yield { type: 'text', delta: '两份账目的日期不一致。\n\n', progressId: 'milestone-1' };
-      yield { type: 'activity', title: '核验更正记录', source: 'agent' };
+      yield { type: 'activity', title: '核验更正记录', detail: '日期对不上，先查更正版本再决定采用哪份。', source: 'agent' };
       await hold;
       yield { type: 'final_text', content: 'separate final answer' };
       yield { type: 'done', terminationReason: 'normal' };
@@ -94,7 +94,8 @@ describe('COT event mapping', () => {
       await vi.advanceTimersByTimeAsync(601);
       const contents = client.events.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT').map(e => JSON.parse(e.content));
       expect(contents.map(e => e.delta.trim())).toEqual([
-        'AGY 会话已就绪。', '**核对两份账目**', '两份账目的日期不一致。', '**核验更正记录**',
+        'AGY 会话已就绪。', '核对两份账目\n先对照同一期间的记录，避免把跨期差异算进去。',
+        '两份账目的日期不一致。', '核验更正记录\n日期对不上，先查更正版本再决定采用哪份。',
       ]);
       expect(new Set(contents.map(e => e.messageId)).size).toBe(4);
       expect(client.completed).toEqual([]);
