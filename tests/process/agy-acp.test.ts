@@ -4,8 +4,13 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgyAdapter, listAgyModels } from '../../src/agent/agy';
 import type { AgentEvent } from '../../src/agent/types';
+import { forwardCommentary } from '../../src/bot/commentary';
 
 const dirs: string[] = [];
+const progressServer = {
+  name: 'lark-bridge-progress', command: process.execPath,
+  args: [expect.stringMatching(/agy-progress-mcp\.mjs$/)],
+};
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
 describe('native Antigravity ACP', () => {
@@ -39,13 +44,96 @@ describe('native Antigravity ACP', () => {
     ]);
     const calls = await h.calls();
     expect(calls[0]).toMatchObject({ argv: expect.arrayContaining(['acp', '--sandbox', '--dangerously-skip-permissions']) });
-    expect(calls).toContainEqual({ method: 'session/resume', params: {
-      sessionId: 'agy-previous', cwd: h.cwd, mcpServers: [],
-    } });
+    expect(calls.find(call => call.method === 'session/resume')?.params).toMatchObject({
+      sessionId: 'agy-previous', cwd: h.cwd, mcpServers: [progressServer],
+    });
     expect(calls).toContainEqual({ method: 'session/prompt', params: {
-      sessionId: 'agy-previous', prompt: [{ type: 'text', text: 'current-scope text' }],
+      sessionId: 'agy-previous', prompt: [
+        { type: 'text', text: expect.stringContaining('report_progress') },
+        { type: 'text', text: 'current-scope text' },
+      ],
     } });
   });
+
+  it('replies with only completed, distinct milestones in the source topic while the ACP turn is still open', async () => {
+    const h = await fixture('commentary');
+    const run = h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-carbon',
+      prompt: 'check the sample records', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const events: AgentEvent[] = [];
+    const replies: { path: string; inThread: boolean; content: string }[] = [];
+    const sink = { async request(path: string, init?: RequestInit) {
+      const body = JSON.parse(String(init?.body));
+      replies.push({ path, inThread: body.reply_in_thread,
+        content: JSON.parse(body.content).zh_cn.content[0][0].text });
+      return { message_id: 'om_progress_' + replies.length };
+    } };
+    const drain = (async () => {
+      for await (const event of forwardCommentary(run.events, sink, 'run', 'om_origin', true)) events.push(event);
+    })();
+    try {
+      await vi.waitFor(() => expect(replies).toHaveLength(3), { timeout: 2_000 });
+      expect(replies).toEqual([
+        'The records disagree on the starting date.',
+        'I traced the difference to a replaced record.',
+        'The replacement is confirmed; I am checking its scope.',
+      ].map(content => ({ path: '/open-apis/im/v1/messages/om_origin/reply', inThread: true, content })));
+      expect(events.some(e => e.type === 'final_text')).toBe(false);
+
+      await h.finishPrompt();
+      await drain;
+      expect(events.filter(e => e.type === 'final_text')).toEqual([{ type: 'final_text', content: 'test reply' }]);
+      expect(events.filter(e => e.type === 'tool_use')).toHaveLength(1);
+      expect(JSON.stringify(events)).not.toMatch(/private|another group|fourth milestone/);
+      const calls = await h.calls();
+      expect(calls.find(call => call.method === 'session/new')?.params).toMatchObject({
+        cwd: h.cwd, mcpServers: [progressServer],
+      });
+    } finally {
+      await run.stop();
+      await drain;
+    }
+  });
+
+  // Billed native inference, with isolated input files and a synthetic Lark sink.
+  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('sends a written checkpoint from native AGY before the final answer', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'bridge-acp-milestone-'));
+    dirs.push(cwd);
+    await writeFile(join(cwd, 'plan.txt'), 'Opening count: 36\n');
+    await writeFile(join(cwd, 'ledger.txt'), 'Opening count: 34\n');
+    await writeFile(join(cwd, 'correction.txt'), 'Confirmed final count: 35\n');
+    const run = new AgyAdapter().run({ runId: 'native-milestone', cwd, model: 'gemini-4-carbon',
+      reasoningEffort: 'low', sandbox: 'danger-full-access', stopGraceMs: 0,
+      prompt: 'Isolated read-only test. Read plan.txt and ledger.txt first. When you find the mismatch, use '
+        + 'report_progress to give me a brief update stating both counts before opening correction.txt. '
+        + 'Then read correction.txt and reply with only the confirmed final count. Read only those three files.' });
+    const replies: string[] = [];
+    const order: string[] = [];
+    const deadline = setTimeout(() => void run.stop(), 100_000);
+    try {
+      const sink = { async request(path: string, init?: RequestInit) {
+        expect(path).toBe('/open-apis/im/v1/messages/om_synthetic/reply');
+        const body = JSON.parse(String(init?.body));
+        expect(body.reply_in_thread).toBe(true);
+        replies.push(JSON.parse(body.content).zh_cn.content[0][0].text);
+        order.push('commentary');
+        return { message_id: 'om_synthetic_receipt' };
+      } };
+      for await (const evt of forwardCommentary(run.events, sink, run.runId, 'om_synthetic', true)) {
+        if (evt.type === 'final_text') {
+          expect(evt.content.trim()).toBe('35');
+          order.push('final');
+        }
+        if (evt.type === 'error') throw new Error(evt.message);
+      }
+      expect(replies).toHaveLength(1);
+      expect(replies[0]).toContain('36');
+      expect(replies[0]).toContain('34');
+      expect(order).toEqual(['commentary', 'final']);
+    } finally {
+      clearTimeout(deadline);
+      await run.stop();
+    }
+  }, 105_000);
 
   it('never prompts if the upstream substitutes a model or refuses to resume', async () => {
     for (const [mode, id] of [['substitute', undefined], ['broken-session', 'agy-previous']] as const) {
@@ -134,11 +222,11 @@ describe('native Antigravity ACP', () => {
     }
     const resumes = (await h.calls()).filter(call => call.method === 'session/resume');
     expect(resumes.map(call => call.params)).toMatchObject([
-      { cwd: h.cwd, mcpServers: [{
+      { cwd: h.cwd, mcpServers: [progressServer, {
         name: 'repository-memory', command: process.execPath,
         args: [expect.stringMatching(/agy-obsidian-mcp\.mjs$/), h.cwd, 'docs'],
       }] },
-      { cwd: other, mcpServers: [] },
+      { cwd: other, mcpServers: [progressServer] },
     ]);
   });
 
@@ -173,6 +261,7 @@ describe('native Antigravity ACP', () => {
         expect(prompts).toHaveLength(outcome === 'continue' ? 2 : 1);
         if (outcome === 'continue') {
           expect(prompts[1]?.params).toMatchObject({ sessionId: 'agy-new', prompt: expect.arrayContaining([
+            { type: 'text', text: expect.stringContaining('report_progress') },
             { type: 'text', text: 'follow-up marker' },
           ]) });
           expect(JSON.stringify(prompts[1]?.params)).not.toContain('original request');
@@ -281,7 +370,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     text(params.sessionId, 'agent_message_chunk', 'test ');
     text(params.sessionId, 'agent_message_chunk', 'reply');
     result = { stopReason: 'end_turn' };
-    if (fault === 'progress') {
+    if (fault === 'progress' || fault === 'commentary') {
       const read = { sessionUpdate: 'tool_call', toolCallId: 'private-id', kind: 'read',
         status: 'in_progress', title: 'private title', rawInput: { path: 'private path' } };
       const completed = { sessionUpdate: 'tool_call_update', toolCallId: read.toolCallId, status: 'completed',
@@ -292,7 +381,29 @@ createInterface({ input: process.stdin }).on('line', line => {
       update(params.sessionId, completed);
       update(params.sessionId, completed);
       update(params.sessionId, { ...completed, toolCallId: 'unstarted-tool' });
-      update(params.sessionId, { ...read, toolCallId: 'tool-2', kind: 'private kind', status: 'failed' });
+      if (fault === 'progress') {
+        update(params.sessionId, { ...read, toolCallId: 'tool-2', kind: 'private kind', status: 'failed' });
+      } else {
+        const name = 'mcp_lark-bridge-progress_report_progress';
+        const report = (sessionId, toolCallId, message, status = 'completed') => {
+          const event = { toolCallId, name, kind: 'other', title: 'private title',
+            rawInput: { message, toolSummary: 'private summary' } };
+          update(sessionId, { ...event, status: 'in_progress', sessionUpdate: 'tool_call' });
+          update(sessionId, { ...event, status, sessionUpdate: 'tool_call_update' });
+        };
+        report('other-session', 'wrong-scope', 'another group');
+        update(params.sessionId, { name, sessionUpdate: 'tool_call_update', toolCallId: 'unknown',
+          status: 'completed', rawInput: { message: 'private untracked result' } });
+        report(params.sessionId, 'failed', 'private rejected update', 'failed');
+        report(params.sessionId, 'empty', '  ');
+        report(params.sessionId, 'long', 'private '.repeat(80));
+        report(params.sessionId, 'first', 'The records disagree on the starting date.');
+        report(params.sessionId, 'first', 'private repeated call');
+        report(params.sessionId, 'duplicate', ' The records disagree on the starting date. ');
+        report(params.sessionId, 'second', 'I traced the difference to a replaced record.');
+        report(params.sessionId, 'third', 'The replacement is confirmed; I am checking its scope.');
+        report(params.sessionId, 'fourth', 'fourth milestone');
+      }
       const timer = setInterval(() => {
         if (!existsSync(${JSON.stringify(finish)})) return;
         clearInterval(timer);

@@ -216,9 +216,12 @@ back to the next normal turn. The original prompt is not resent, and the
 executor does not change.
 
 The Lark progress panel shows AGY tool categories and completion states while
-the turn runs, or short progress updates when tool calls are hidden. It does not
-show native reasoning, tool arguments, or tool output. The final answer still
-goes out once, at the end.
+the turn runs, or compact statuses when tool calls are hidden. For a material
+finding, completed milestone, or blocker, AGY can send a short written update
+as a reply to the original message in its chat or topic, even with the panel
+off. Routine steps do not generate these replies. The bridge sends at most
+three distinct updates per run. Native reasoning, tool arguments and results
+stay private, and the final answer is delivered separately at the end.
 
 To let AGY consult an existing Obsidian vault, the local operator can set
 `agyMemory: { "workspace": "/absolute/workspace", "vault": "docs" }` on the

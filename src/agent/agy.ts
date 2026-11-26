@@ -14,8 +14,27 @@ const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'cl
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
 const TURN_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_PROGRESS_TOOLS = 128;
+const PROGRESS_SERVER = 'lark-bridge-progress';
+const PROGRESS_TOOL = `mcp_${PROGRESS_SERVER}_report_progress`;
+const MAX_MILESTONES = 3;
+const PROGRESS_INSTRUCTION = '需要在任务结束前告诉用户关键进展时，调用 report_progress，用对方的语言写一两句，Bridge 会回复到原会话。'
+  + '只在有改变后续方向的发现、完成有意义的阶段、或遇到需要用户知道或决定的阻塞时发。短任务、例行工具动作、重复信息不发。'
+  + '发送前按工作区的文案要求复核实际文字。只写适合发回当前会话的内容，不发思考原文、命令参数、工具输出、私密信息或最终答案。'
+  + '发完继续做已获授权的工作，最终答案仍用正常回复。';
 const CONTINUATION_INSTRUCTION = '这是同一 AGY 会话的补充指令。接着处理未完成的工作，不要重跑原始请求。'
   + '已完成或结果未确认的外部操作，不要直接重复执行。';
+
+function mcpScript(name: string): string {
+  const root = import.meta.url.endsWith('/agy.ts') ? '../..' : '..';
+  return fileURLToPath(new URL(`${root}/bin/${name}`, import.meta.url));
+}
+
+function milestoneText(raw: unknown): string | null {
+  const message = rpcObject(raw).message;
+  if (typeof message !== 'string' || message.length > 400) return null;
+  const text = message.trim();
+  return text && !/[\u0000-\u001f\u007f-\u009f]/u.test(text) ? text : null;
+}
 
 function progressToolName(kind: unknown): string {
   switch (kind) {
@@ -135,11 +154,14 @@ export class AgyAdapter implements AgentAdapter {
     }
     const { cwd, model } = opts;
     const memory = this.config.memory?.();
-    const mcpServers = memory?.workspace === cwd ? [{
+    const mcpServers = [{
+      name: PROGRESS_SERVER, command: process.execPath, env: [],
+      args: [mcpScript('agy-progress-mcp.mjs')],
+    }];
+    if (memory?.workspace === cwd) mcpServers.push({
       name: 'repository-memory', command: process.execPath, env: [],
-      args: [fileURLToPath(new URL(`${import.meta.url.endsWith('/agy.ts') ? '../..' : '..'}/bin/agy-obsidian-mcp.mjs`,
-        import.meta.url)), cwd, memory.vault],
-    }] : [];
+      args: [mcpScript('agy-obsidian-mcp.mjs'), cwd, memory.vault],
+    });
     let sessionId: string | undefined;
     let accepting = true;
     let prompting = false;
@@ -154,7 +176,8 @@ export class AgyAdapter implements AgentAdapter {
     let reportedToolResult = false;
     const events = new Readable({ objectMode: true, read() {} });
     const publish = (event: AgentEvent) => events.push(event);
-    const tools = new Map<string, { id?: string; finished: boolean }>();
+    const tools = new Map<string, { id?: string; finished: boolean; milestone?: string | null }>();
+    const milestones = new Set<string>();
     const settleFollowUp = (sent: boolean): void => {
       const request = followUp;
       followUp = undefined;
@@ -185,11 +208,18 @@ export class AgyAdapter implements AgentAdapter {
         }
         let tool = tools.get(callId);
         if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
-          tool = { id: toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined, finished: false };
+          const isMilestone = update.name === PROGRESS_TOOL;
+          tool = {
+            id: !isMilestone && toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined,
+            finished: false,
+            milestone: isMilestone ? milestoneText(update.rawInput) : undefined,
+          };
           tools.set(callId, tool);
           // Only the category and status belong on the shared chat's progress card.
-          if (tools.size === 1) publish({ type: 'progress', delta: 'AGY 正在执行任务步骤。' });
-          if (tool.id) publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
+          if (tool.id) {
+            if (toolSequence === 1) publish({ type: 'progress', delta: 'AGY 正在执行任务步骤。' });
+            publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
+          }
         }
         if (!tool) {
           if (!finished) unknownToolState = true;
@@ -198,6 +228,19 @@ export class AgyAdapter implements AgentAdapter {
         if (tool.finished || !finished) return;
         tool.finished = true;
         const failed = update.status === 'failed';
+        if (tool.milestone !== undefined) {
+          // ACP has no commentary phase. Only this exact, completed MCP call
+          // can produce a separate reply; other text and tool payloads cannot.
+          if (!failed && tool.milestone && milestones.size < MAX_MILESTONES
+            && (update.name === undefined || update.name === PROGRESS_TOOL)) {
+            const key = tool.milestone.replace(/\s+/gu, ' ');
+            if (!milestones.has(key)) {
+              milestones.add(key);
+              publish({ type: 'text', delta: `${tool.milestone}\n\n`, progressId: `agy-milestone-${milestones.size}` });
+            }
+          }
+          return;
+        }
         if (tool.id) publish({ type: 'tool_result', id: tool.id, isError: failed,
           output: failed ? '工具调用失败' : '工具调用已完成' });
         if (!reportedToolResult) {
@@ -280,9 +323,11 @@ export class AgyAdapter implements AgentAdapter {
           unknownToolState = turnObserved = cancelRequested = false;
           prompting = true;
           const response = await rpc.request('session/prompt', {
-            sessionId, prompt: next
-              ? [{ type: 'text', text: CONTINUATION_INSTRUCTION }, { type: 'text', text: next.prompt }]
-              : [{ type: 'text', text: opts.prompt }],
+            sessionId, prompt: [
+              { type: 'text', text: PROGRESS_INSTRUCTION },
+              ...(next ? [{ type: 'text', text: CONTINUATION_INSTRUCTION }] : []),
+              { type: 'text', text: next?.prompt ?? opts.prompt },
+            ],
           }, Math.max(1, deadline - Date.now()), next ? () => {
             // Once written, outcome may be ambiguous on transport failure. Do not enqueue it again.
             settleFollowUp(true);
