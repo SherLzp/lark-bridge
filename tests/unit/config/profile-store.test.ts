@@ -27,6 +27,18 @@ async function tmpRoot(): Promise<string> {
 }
 
 describe('profile store canonical serialization', () => {
+  it('keeps the scoped AGY memory setting across a config save', async () => {
+    const root = await tmpRoot();
+    const path = join(root, 'config.json');
+    const profile = createDefaultProfileConfig({
+      agentKind: 'codex', accounts: { app }, codex: { binaryPath: 'codex' },
+    });
+    const memory = { workspace: join(root, 'workspace'), vault: 'docs' };
+    profile.agyMemory = memory;
+    await saveRootConfig(createRootConfig('codex', profile), path);
+    expect((await loadRootConfig(path))?.profiles.codex?.agyMemory).toEqual(memory);
+  });
+
   it('preserves task opt-in when config is saved and loaded', async () => {
     const root = await tmpRoot();
     const profile = createDefaultProfileConfig({ agentKind: 'claude', accounts: { app } });
