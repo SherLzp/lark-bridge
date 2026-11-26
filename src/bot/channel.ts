@@ -870,7 +870,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const attachmentOnly = emsg.resources.length > 0 && instruction === '';
   const currentModel = lastRunModelByScope.get(scope);
   const routeUnchanged = () => !currentModel || currentModel === JSON.stringify(imModelRoute(controls, msg.chatId));
-  const handle = routeUnchanged() ? activeRuns.get(scope) : undefined;
+  const running = routeUnchanged() ? activeRuns.get(scope) : undefined;
+  const handle = running && (running.run.followUpMode === 'continue') === agy ? running : undefined;
+  const followUpCwd = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default;
+  const followUpGeneration = sessionCatalog?.generationFor(scope);
   const deliver = async () => {
     // /stop and /new must win even while a quote or attachment is downloading.
     if (handle?.interrupted) return;
@@ -885,10 +888,20 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         const images = attachments
           .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
           .map((attachment) => attachment.absPath);
-        if (routeUnchanged() && activeRuns.get(scope) === handle && await activeRuns.steerFollowUp(
+        const stillAuthorized = () => !handle.interrupted && routeUnchanged() && activeRuns.get(scope) === handle
+          && (!agy || (allowsAgy(controls.profileConfig)
+            && sessionCatalog?.generationFor(scope) === followUpGeneration
+            && (workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default) === followUpCwd
+            && batch.every(message => admittedToAgy.get(message) === true && supportsAgyInput(message)
+              && mayRunAgy(controls, message) && (message.chatType === 'p2p'
+                ? canUseDm(controls.profileConfig, controls, message.senderId).ok
+                : canUseGroup(controls.profileConfig, controls, message.chatId, message.senderId).ok))));
+        if (stillAuthorized() && await activeRuns.steerFollowUp(
           scope, buildPrompt(batch, promptAttachments, quotes, [], channel.botIdentity, attachmentInstructions), images,
+          agy ? stillAuthorized : undefined,
         )) {
-          log.info('intake', 'follow-up-steered', { scope, msgId: emsg.messageId });
+          log.info('intake', handle.run.followUpMode === 'continue' ? 'follow-up-continued' : 'follow-up-steered',
+            { scope, msgId: emsg.messageId });
           for (const message of batch) {
             scheduleSteerReactionCleanup(
               channel, message.messageId, addWorkingReaction(channel, message.messageId), handle.run,
@@ -915,8 +928,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   if (handle?.run.steer) {
     // A quick text must not overtake an earlier image/quote or attachment reference.
     const delivery = (handle.followUpTail ?? Promise.resolve()).then(deliver);
-    handle.followUpTail = delivery.catch(() => {});
-    await delivery;
+    const waitForCheckpoint = handle.run.followUpMode === 'continue';
+    handle.followUpTail = delivery.catch(err => {
+      if (waitForCheckpoint) log.fail('intake', err);
+    });
+    // A long native tool must not hold up receipt of further IM or /stop.
+    if (!waitForCheckpoint) await delivery;
   } else {
     await deliver();
   }

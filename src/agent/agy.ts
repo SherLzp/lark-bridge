@@ -14,6 +14,8 @@ const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'cl
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
 const TURN_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_PROGRESS_TOOLS = 128;
+const CONTINUATION_INSTRUCTION = '这是同一 AGY 会话的补充指令。接着处理未完成的工作，不要重跑原始请求。'
+  + '已完成或结果未确认的外部操作，不要直接重复执行。';
 
 function progressToolName(kind: unknown): string {
   switch (kind) {
@@ -139,18 +141,34 @@ export class AgyAdapter implements AgentAdapter {
         import.meta.url)), cwd, memory.vault],
     }] : [];
     let sessionId: string | undefined;
+    let accepting = true;
     let prompting = false;
     let stopping = false;
+    let turnObserved = false;
+    let cancelRequested = false;
+    let unknownToolState = false;
+    let toolSequence = 0;
+    let followUp: { prompt: string; allowed: () => boolean; settle: (sent: boolean) => void } | undefined;
     let answer = '';
     let stage = '启动';
     let reportedToolResult = false;
     const events = new Readable({ objectMode: true, read() {} });
     const publish = (event: AgentEvent) => events.push(event);
-    const tools = new Map<string, { id: string; finished: boolean }>();
+    const tools = new Map<string, { id?: string; finished: boolean }>();
+    const settleFollowUp = (sent: boolean): void => {
+      const request = followUp;
+      followUp = undefined;
+      request?.settle(sent);
+    };
     const rpc = new StdioRpc(this.config.binary ?? 'agy', [...BASE_ARGS, '--dangerously-skip-permissions'],
       { cwd, env: agyProcessEnv(this.config.lark) }, (method, params) => {
         if (!prompting || stopping || method !== 'session/update' || params.sessionId !== sessionId) return;
         const update = rpcObject(params.update);
+        if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']
+          .some(kind => update.sessionUpdate === kind)) {
+          turnObserved = true;
+          if (followUp) setImmediate(cancelAtCheckpoint);
+        }
         if (update.sessionUpdate === 'agent_message_chunk') {
           const content = rpcObject(update.content);
           if (content.type !== 'text' || typeof content.text !== 'string') return;
@@ -160,19 +178,27 @@ export class AgyAdapter implements AgentAdapter {
         }
         if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return;
         const callId = update.toolCallId;
-        if (typeof callId !== 'string' || !callId || callId.length > 256) return;
+        const finished = update.status === 'completed' || update.status === 'failed';
+        if (typeof callId !== 'string' || !callId || callId.length > 256) {
+          if (!finished) unknownToolState = true;
+          return;
+        }
         let tool = tools.get(callId);
         if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
-          tool = { id: `agy-tool-${tools.size + 1}`, finished: false };
+          tool = { id: toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined, finished: false };
           tools.set(callId, tool);
           // Only the category and status belong on the shared chat's progress card.
           if (tools.size === 1) publish({ type: 'progress', delta: 'AGY 正在执行任务步骤。' });
-          publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
+          if (tool.id) publish({ type: 'tool_use', id: tool.id, name: progressToolName(update.kind), input: undefined });
         }
-        if (!tool || tool.finished || (update.status !== 'completed' && update.status !== 'failed')) return;
+        if (!tool) {
+          if (!finished) unknownToolState = true;
+          return;
+        }
+        if (tool.finished || !finished) return;
         tool.finished = true;
         const failed = update.status === 'failed';
-        publish({ type: 'tool_result', id: tool.id, isError: failed,
+        if (tool.id) publish({ type: 'tool_result', id: tool.id, isError: failed,
           output: failed ? '工具调用失败' : '工具调用已完成' });
         if (!reportedToolResult) {
           reportedToolResult = true;
@@ -180,14 +206,34 @@ export class AgyAdapter implements AgentAdapter {
         }
       });
 
+    function cancelAtCheckpoint(): void {
+      if (!followUp || stopping || !prompting || !sessionId || cancelRequested) return;
+      if (!followUp.allowed()) { settleFollowUp(false); return; }
+      if (!turnObserved || unknownToolState || [...tools.values()].some(tool => !tool.finished)) return;
+      cancelRequested = rpc.notify('session/cancel', { sessionId });
+    }
+
+    const steer = async (prompt: string, images?: readonly string[], stillAuthorized?: () => boolean): Promise<boolean> => {
+      const allowed = () => {
+        try { return stillAuthorized?.() ?? true; } catch { return false; }
+      };
+      if (!accepting || stopping || followUp || images?.length || !prompt.trim() || !allowed()) return false;
+      return new Promise(resolve => {
+        followUp = { prompt, allowed, settle: resolve };
+        publish({ type: 'progress', delta: '收到补充，当前步骤收尾后接续。' });
+        setImmediate(cancelAtCheckpoint);
+      });
+    };
+
     const waitForExit = (timeoutMs: number) => Promise.race([
       rpc.exited.then(() => true), delay(timeoutMs, false, { ref: false }),
     ]);
     const stop = async () => {
       if (!stopping) {
         stopping = true;
+        settleFollowUp(false);
         if (prompting && sessionId) {
-          rpc.notify('session/cancel', { sessionId });
+          if (!cancelRequested) rpc.notify('session/cancel', { sessionId });
           if (await waitForExit(Math.min(opts.stopGraceMs ?? 2_000, 5_000))) return;
         }
         rpc.close();
@@ -223,32 +269,55 @@ export class AgyAdapter implements AgentAdapter {
           || (opts.reasoningEffort && option(active, 'thought_level').currentValue !== opts.reasoningEffort)) {
           throw new Error('ACP selection changed');
         }
-        stage = '执行请求';
-        if (stopping) throw new Error('AGY cancelled');
-        prompting = true;
         publish({ type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' });
-        const response = await rpc.request('session/prompt', {
-          sessionId, prompt: [{ type: 'text', text: opts.prompt }],
-        }, TURN_TIMEOUT_MS);
-        prompting = false;
-        if (stopping || response.stopReason === 'cancelled') throw new Error('AGY cancelled');
-        if (response.stopReason !== 'end_turn' || !answer.trim()) throw new Error('AGY did not finish');
+        const deadline = Date.now() + TURN_TIMEOUT_MS;
+        let next: typeof followUp;
+        do {
+          if (stopping) throw new Error('AGY cancelled');
+          stage = next ? '接续补充' : '执行请求';
+          answer = '';
+          tools.clear();
+          unknownToolState = turnObserved = cancelRequested = false;
+          prompting = true;
+          const response = await rpc.request('session/prompt', {
+            sessionId, prompt: next
+              ? [{ type: 'text', text: CONTINUATION_INSTRUCTION }, { type: 'text', text: next.prompt }]
+              : [{ type: 'text', text: opts.prompt }],
+          }, Math.max(1, deadline - Date.now()), next ? () => {
+            // Once written, outcome may be ambiguous on transport failure. Do not enqueue it again.
+            settleFollowUp(true);
+            publish({ type: 'progress', delta: '补充已交给同一个 AGY 会话。' });
+          } : undefined);
+          prompting = false;
+          if (stopping) throw new Error('AGY cancelled');
+          const ended = response.stopReason === 'end_turn';
+          // If cancel raced a natural end, do not let that notification hit a new prompt.
+          const canContinue = cancelRequested ? response.stopReason === 'cancelled' : ended;
+          next = canContinue && followUp?.allowed() && Date.now() < deadline
+            ? followUp : undefined;
+          if (!next && (!ended || !answer.trim())) throw new Error('AGY did not finish');
+        } while (next);
+        accepting = false;
         stage = '保存会话';
         await rpc.request('session/close', { sessionId }, 5_000);
         publish({ type: 'system', sessionId, model });
         publish({ type: 'final_text', content: answer });
         publish({ type: 'done', sessionId, terminationReason: 'normal' });
       } catch {
-        publish({ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed',
-          message: stopping ? 'AGY 已停止。' : `AGY 未能${stage}。本次没有自动切回 Codex。` });
+        const message = stopping ? 'AGY 已停止。'
+          : stage === '接续补充' ? 'AGY 未确认补充处理完成，本次没有自动重发或切换模型。'
+            : `AGY 未能${stage}。本次没有自动切回 Codex。`;
+        publish({ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed', message });
       } finally {
+        accepting = false;
+        settleFollowUp(false);
         rpc.close();
         events.push(null);
       }
     })();
 
     return {
-      runId: opts.runId, followUpMode: 'queue', stop, waitForExit, events,
+      runId: opts.runId, followUpMode: 'continue', steer, stop, waitForExit, events,
     };
   }
 }

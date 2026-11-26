@@ -142,6 +142,57 @@ describe('native Antigravity ACP', () => {
     ]);
   });
 
+  it.each(['continue', 'revoked', 'stop', 'race'] as const)(
+    'handles a pending follow-up after the current ACP tool: %s',
+    async (outcome) => {
+      const h = await fixture(outcome === 'race' ? 'follow-up-race' : 'follow-up');
+      const run = h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+        prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 100 });
+      const events: AgentEvent[] = [];
+      const drain = (async () => {
+        for await (const event of run.events) events.push(event);
+      })();
+      try {
+        await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
+        expect(run.steer).toBeTypeOf('function');
+        let authorized = true;
+        const admission = run.steer!('follow-up marker', undefined, () => authorized);
+        expect((await h.calls()).some(c => c.method === 'session/cancel')).toBe(false);
+        if (outcome === 'stop') {
+          await run.stop();
+          await expect(admission).resolves.toBe(false);
+        } else {
+          authorized = outcome !== 'revoked';
+          await h.finishTool();
+          await expect(admission).resolves.toBe(outcome === 'continue');
+          if (outcome === 'revoked') await h.finishPrompt();
+        }
+        await drain;
+        const calls = await h.calls();
+        const prompts = calls.filter(c => c.method === 'session/prompt');
+        expect(prompts).toHaveLength(outcome === 'continue' ? 2 : 1);
+        if (outcome === 'continue') {
+          expect(prompts[1]?.params).toMatchObject({ sessionId: 'agy-new', prompt: expect.arrayContaining([
+            { type: 'text', text: 'follow-up marker' },
+          ]) });
+          expect(JSON.stringify(prompts[1]?.params)).not.toContain('original request');
+          expect(calls.filter(c => c.method === 'session/cancel')).toHaveLength(1);
+          expect(events.filter(e => e.type === 'final_text')).toEqual([
+            { type: 'final_text', content: 'updated answer' },
+          ]);
+        }
+        if (outcome === 'revoked') expect(calls.some(c => c.method === 'session/cancel')).toBe(false);
+        if (outcome === 'race') {
+          expect(calls.filter(c => c.method === 'session/cancel')).toHaveLength(1);
+          expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+        }
+      } finally {
+        await run.stop();
+        await drain;
+      }
+    },
+  );
+
 async function collect(run: ReturnType<AgyAdapter['run']>): Promise<AgentEvent[]> {
   const result: AgentEvent[] = [];
   for await (const event of run.events) result.push(event);
@@ -155,6 +206,7 @@ async function fixture(fault?: string) {
   const log = join(cwd, 'calls.jsonl');
   const binary = join(cwd, 'agy.cjs');
   const finish = join(cwd, 'finish-prompt');
+  const toolDone = join(cwd, 'finish-tool');
   await writeFile(log, '');
   await writeFile(binary, `#!/usr/bin/env node
 const { createInterface } = require('node:readline');
@@ -174,9 +226,17 @@ const options = () => [
   pick('mode', mode, ['default', 'plan']),
 ];
 const emit = body => console.log(JSON.stringify({ jsonrpc: '2.0', ...body }));
+let heldPrompt, toolReported = false;
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line);
   capture({ method, params });
+  if (method === 'session/cancel' && heldPrompt && heldPrompt.sessionId === params.sessionId) {
+    clearInterval(heldPrompt.timer);
+    const oldId = heldPrompt.id;
+    heldPrompt = undefined;
+    emit({ id: oldId, result: { stopReason: fault === 'follow-up-race' ? 'end_turn' : 'cancelled' } });
+    return;
+  }
   if (typeof id !== 'number') return;
   let result = {};
   if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } };
@@ -196,6 +256,26 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'session/prompt') {
     const update = (sessionId, update) => emit({ method: 'session/update', params: { sessionId, update } });
     const text = (sessionId, sessionUpdate, text) => update(sessionId, { sessionUpdate, content: { type: 'text', text } });
+    if (fault === 'follow-up' || fault === 'follow-up-race') {
+      if (params.prompt.some(part => part.text === 'follow-up marker')) {
+        text(params.sessionId, 'agent_message_chunk', 'updated answer');
+        return emit({ id, result: { stopReason: 'end_turn' } });
+      }
+      text(params.sessionId, 'agent_message_chunk', 'old partial answer');
+      update(params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'held-tool', status: 'in_progress' });
+      const timer = setInterval(() => {
+        if (!toolReported && existsSync(${JSON.stringify(toolDone)})) {
+          toolReported = true;
+          update(params.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'held-tool', status: 'completed' });
+        }
+        if (!existsSync(${JSON.stringify(finish)})) return;
+        clearInterval(timer);
+        heldPrompt = undefined;
+        emit({ id, result: { stopReason: 'end_turn' } });
+      }, 10);
+      heldPrompt = { id, timer, sessionId: params.sessionId };
+      return;
+    }
     text('another-session', 'agent_message_chunk', 'other group');
     text(params.sessionId, 'agent_thought_chunk', 'private thought');
     text(params.sessionId, 'agent_message_chunk', 'test ');
@@ -228,6 +308,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   return {
     cwd, binary, agent: new AgyAdapter({ binary }),
     finishPrompt: () => writeFile(finish, ''),
+    finishTool: () => writeFile(toolDone, ''),
     calls: async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean)
       .map(line => JSON.parse(line) as { method?: string; params?: unknown }),
   };

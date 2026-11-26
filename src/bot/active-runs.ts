@@ -92,11 +92,12 @@ export class ActiveRuns {
     return this.interrupt(chatId);
   }
 
-  async steerFollowUp(chatId: string, prompt: string, images?: readonly string[]): Promise<boolean> {
+  async steerFollowUp(chatId: string, prompt: string, images?: readonly string[], stillAuthorized?: () => boolean): Promise<boolean> {
     const run = this.handles.get(chatId)?.run;
     if (!run?.steer) return false;
     try {
-      return await run.steer(prompt, images);
+      return stillAuthorized ? await run.steer(prompt, images, stillAuthorized)
+        : await run.steer(prompt, images);
     } catch {
       return false;
     }

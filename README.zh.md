@@ -212,6 +212,10 @@ Bridge 通过 [官方 ACP](https://antigravity.google/docs/ide/extensions/acp/#o
 加 `--dangerously-skip-permissions` 自动批准工具操作。不放宽受限 profile 的权限；
 AGY 运行失败不会自动切回 Codex。
 
+AGY 运行中收到纯文本补充时，Bridge 先等已观察到的工具收尾，再用 ACP v1 取消旧一轮。
+旧一轮确认结束后，补充在同一个原生会话中接着处理。若取消信号与自然结束撞在一起，
+补充走正常下一轮。不会重发原任务，也不会切换执行器。
+
 飞书进度面板会实时显示 AGY 工具的类型和完成状态。关闭工具明细时，仍显示简短阶段进度。
 不显示内部思考、工具参数或输出；最终答复仍在整轮结束后单独发送。
 

@@ -13,12 +13,14 @@ export interface FakeAgentRun extends AgentRun {
   complete(): void;
 }
 
+type FakeSteer = NonNullable<AgentRun['steer']>;
+
 class FakeRun implements FakeAgentRun {
   readonly runId: string;
   readonly opts: AgentRunOptions;
   readonly events: AsyncIterable<AgentEvent>;
   readonly waitForExitResult: boolean;
-  readonly followUpMode?: 'queue' | 'interrupt';
+  readonly followUpMode?: AgentRun['followUpMode'];
   #stopped = false;
   #waitForExitCalls = 0;
   #releaseHold: (() => void) | undefined;
@@ -27,8 +29,8 @@ class FakeRun implements FakeAgentRun {
     opts: AgentRunOptions,
     events: readonly AgentEvent[],
     waitForExitResult: boolean,
-    followUpMode?: 'queue' | 'interrupt',
-    private readonly steerHandler?: (prompt: string, images?: readonly string[]) => Promise<boolean>,
+    followUpMode?: AgentRun['followUpMode'],
+    private readonly steerHandler?: FakeSteer,
     private readonly holdOpen = false,
   ) {
     this.runId = opts.runId;
@@ -55,8 +57,9 @@ class FakeRun implements FakeAgentRun {
     this.#releaseHold?.();
   }
 
-  async steer(prompt: string, images?: readonly string[]): Promise<boolean> {
-    return this.steerHandler ? this.steerHandler(prompt, images) : false;
+  async steer(prompt: string, images?: readonly string[], stillAuthorized?: () => boolean): Promise<boolean> {
+    if (!this.steerHandler) return false;
+    return stillAuthorized ? this.steerHandler(prompt, images, stillAuthorized) : this.steerHandler(prompt, images);
   }
 
   async waitForExit(): Promise<boolean> {
@@ -91,8 +94,8 @@ export class FakeAgentAdapter implements AgentAdapter {
   #available: boolean;
   #eventRuns: AgentEvent[][];
   #waitForExitResults: boolean[];
-  #followUpMode: 'queue' | 'interrupt' | undefined;
-  #steer: ((prompt: string, images?: readonly string[]) => Promise<boolean>) | undefined;
+  #followUpMode: AgentRun['followUpMode'];
+  #steer: FakeSteer | undefined;
   #holdOpen: boolean;
 
   constructor(options: {
@@ -101,8 +104,8 @@ export class FakeAgentAdapter implements AgentAdapter {
     available?: boolean;
     events?: FakeAgentEvents;
     waitForExit?: boolean | readonly boolean[];
-    followUpMode?: 'queue' | 'interrupt';
-    steer?: (prompt: string, images?: readonly string[]) => Promise<boolean>;
+    followUpMode?: AgentRun['followUpMode'];
+    steer?: FakeSteer;
     holdOpen?: boolean;
   } = {}) {
     this.id = options.id ?? 'fake-agent';

@@ -118,6 +118,42 @@ describe('native AGY model switch in the IM bridge', () => {
     expect(h.bound('agy')).toBeUndefined();
   });
 
+  it('receives AGY follow-ups while waiting for a checkpoint and hands them off in order', async () => {
+    const releases: Array<() => void> = [];
+    const receipts: boolean[] = [];
+    const steer = vi.fn(async (_prompt: string, _images?: readonly string[], allowed?: () => boolean) => {
+      await new Promise<void>(resolve => releases.push(resolve));
+      const ok = allowed?.() === true;
+      receipts.push(ok);
+      return ok;
+    });
+    const agent = new FakeAgentAdapter({ id: 'agy', holdOpen: true, followUpMode: 'continue', steer,
+      events: [[{ type: 'system', sessionId: 'native-agy' }, final('Updated answer')]] });
+    const h = await harness({ codex: fakeCodex([]), agent });
+    await h.command('/model gemini-4-neon', '原生 AGY');
+    const first = await h.message('Continue working');
+    await vi.waitFor(() => expect(agent.runs).toHaveLength(1), { timeout: 2_000 });
+    try {
+      await h.message('First supplementary instruction');
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      await h.message('Second supplementary instruction');
+      expect(steer).toHaveBeenCalledTimes(1);
+      releases[0]!();
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(2));
+      expect(steer.mock.calls.map(call => call[0])).toEqual([
+        expect.stringContaining('First supplementary instruction'),
+        expect.stringContaining('Second supplementary instruction'),
+      ]);
+      releases[1]!();
+      await vi.waitFor(() => expect(receipts).toEqual([true, true]));
+    } finally {
+      releases.forEach(resolve => resolve());
+      agent.runs[0]?.complete();
+    }
+    await h.waitForReply(first, 'Updated answer');
+    expect(agent.runs).toHaveLength(1);
+  });
+
   it('never replaces native bindings or falls back when AGY fails', async () => {
     const codex = fakeCodex([[nativeCodex('thread-gpt'), final('Codex first'), done]]);
     const agent = new FakeAgentAdapter({ id: 'agy', events: [

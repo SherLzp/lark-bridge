@@ -208,6 +208,13 @@ sandbox enabled and uses its native automatic tool approval option
 policy. A restricted profile cannot enable this route, and AGY errors do not
 fall back to Codex.
 
+AGY text follow-ups can continue before the original task finishes. The bridge
+waits for observed running tools, uses ACP v1 cancellation when the current
+turn can stop, and submits the supplement in the same session only after
+that turn ends. If cancellation races a natural end, the supplement falls
+back to the next normal turn. The original prompt is not resent, and the
+executor does not change.
+
 The Lark progress panel shows AGY tool categories and completion states while
 the turn runs, or short progress updates when tool calls are hidden. It does not
 show native reasoning, tool arguments, or tool output. The final answer still

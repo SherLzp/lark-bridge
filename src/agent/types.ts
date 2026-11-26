@@ -60,8 +60,9 @@ export interface AgentRunOptions {
 export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
-  readonly followUpMode?: 'queue' | 'interrupt';
-  steer?(prompt: string, images?: readonly string[]): Promise<boolean>;
+  readonly followUpMode?: 'queue' | 'interrupt' | 'continue';
+  /** A deferred delivery rechecks the live route and actor before dispatch. */
+  steer?(prompt: string, images?: readonly string[], stillAuthorized?: () => boolean): Promise<boolean>;
   stop(): Promise<void>;
   /**
    * Wait up to `timeoutMs` for the agent process to exit on its own.

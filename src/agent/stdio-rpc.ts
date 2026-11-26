@@ -65,7 +65,7 @@ export class StdioRpc {
     });
   }
 
-  request(method: string, params: RpcObject = {}, timeoutMs = 12_000): Promise<RpcObject> {
+  request(method: string, params: RpcObject = {}, timeoutMs = 12_000, onWritten?: () => void): Promise<RpcObject> {
     if (this.closed) return Promise.reject(new Error('Native RPC closed'));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
@@ -76,11 +76,12 @@ export class StdioRpc {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       if (!this.write({ id, method, params })) this.close();
+      else onWritten?.();
     });
   }
 
-  notify(method: string, params: RpcObject = {}): void {
-    this.write({ method, params });
+  notify(method: string, params: RpcObject = {}): boolean {
+    return this.write({ method, params });
   }
 
   close(): void {
