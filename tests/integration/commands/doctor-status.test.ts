@@ -90,6 +90,23 @@ describe('/status and /doctor diagnostics', () => {
     expect(output).toContain('OK');
   });
 
+  it.each(['group', 'topic'] as const)('reports a %s check in the source conversation without sending a DM', async (chatMode) => {
+    const h = await createHarness({ configuredWorkspace: true, chatMode, echoText: 'private echo text' });
+
+    await expect(h.run('/doctor')).resolves.toBe(true);
+
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(h.channel.sent.length).toBeGreaterThan(0);
+    expect(h.channel.sent.every(message => message.chatId === 'chat-1')).toBe(true);
+    expect(h.channel.sent.at(-1)?.options).toMatchObject({
+      replyTo: message('/doctor', chatMode).messageId,
+      ...(chatMode === 'topic' ? { replyInThread: true } : {}),
+    });
+    expect(lastMarkdownOrText(h.channel)).toContain('Agent 连通检查未通过');
+    expect(JSON.stringify(h.channel.sent)).not.toContain('private echo text');
+    expect(JSON.stringify(h.channel.sent)).not.toContain(h.tmp.workspace);
+  });
+
   it('uses the profile default workspace when the chat has no bound cwd', async () => {
     const h = await createHarness({
       configuredWorkspace: true,
@@ -125,6 +142,8 @@ async function createHarness(options: {
   configuredWorkspace: boolean;
   bindWorkspace?: boolean;
   defaultWorkspace?: boolean;
+  chatMode?: 'p2p' | 'group' | 'topic';
+  echoText?: string;
 }): Promise<Harness> {
   const tmp = await createTmpProfile('doctor-status-');
   const channel = createFakeChannel();
@@ -133,7 +152,7 @@ async function createHarness(options: {
   const activeRuns = new ActiveRuns();
   const pool = new ProcessPool(() => 1);
   const agent = new FakeAgentAdapter({
-    events: [[{ type: 'text', delta: 'OK' }, { type: 'done', terminationReason: 'normal' }]],
+    events: [[{ type: 'text', delta: options.echoText ?? 'OK' }, { type: 'done', terminationReason: 'normal' }]],
   });
   const profileConfig = appConfig(options.configuredWorkspace ? tmp.workspace : undefined);
   if (options.defaultWorkspace) {
@@ -168,9 +187,9 @@ async function createHarness(options: {
   const run = (content: string): Promise<boolean> =>
     tryHandleCommand({
       channel: channel as unknown as CommandContext['channel'],
-      msg: message(content),
+      msg: message(content, options.chatMode),
       scope: 'chat-1',
-      chatMode: 'p2p',
+      chatMode: options.chatMode ?? 'p2p',
       sessions,
       workspaces,
       agent,
@@ -199,11 +218,12 @@ function appConfig(defaultWorkspace: string | undefined): ProfileConfig {
   return config;
 }
 
-function message(content: string): NormalizedMessage {
+function message(content: string, chatMode: 'p2p' | 'group' | 'topic' = 'p2p'): NormalizedMessage {
   return {
     messageId: `om-${content.replace(/\W+/g, '-').slice(0, 20)}`,
     chatId: 'chat-1',
-    chatType: 'p2p',
+    chatType: chatMode === 'p2p' ? 'p2p' : 'group',
+    ...(chatMode === 'topic' ? { threadId: 'omt_test' } : {}),
     senderId: 'ou-admin',
     senderName: 'Admin',
     content,

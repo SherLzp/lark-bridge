@@ -169,6 +169,11 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 
 DMs do not require an @ mention. Groups and topic groups require `@bot` by default; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
 
+Confirmations, files, and results from group tasks stay in their original chat
+or topic, even in a one-person group. Delivery failures are reported there
+rather than retried by DM. Group `/doctor` returns a summary; users can request
+the full report by running it in a DM themselves.
+
 ## Reply Display and COT
 
 `/config` controls three presentation settings:

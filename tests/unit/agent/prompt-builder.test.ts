@@ -97,6 +97,23 @@ describe('agent prompt builder', () => {
     expect(prompt).not.toContain('<quoted_messages>');
     expect(prompt).not.toContain('<interactive_cards>');
     expect(prompt).not.toContain('<comment_context>');
+    expect(prompt).not.toContain('<bridge_instructions>');
+  });
+
+  it('anchors a group delivery to the triggering message and never defaults to the sender’s DM', () => {
+    const prompt = buildAgentPrompt({
+      context: { chatId: 'oc_group', chatType: 'group', threadId: 'omt_topic',
+        senderId: 'ou_operator', messageIds: ['om_origin'], source: 'im' },
+      instructions: ['Keep existing instructions.'],
+      userInput: '把确认发给我',
+    });
+    const rules = readSection(prompt, 'bridge_instructions') as string[];
+    expect(rules).toContain('Keep existing instructions.');
+    expect(rules.join(' ')).toContain('lark-cli im +messages-reply');
+    expect(rules.join(' ')).toContain('--reply-in-thread');
+    expect(rules.join(' ')).toContain('bridge_context.chatId');
+    expect(rules.join(' ')).toContain('不自动私发');
+    expect(readSection(prompt, 'user_input')).toEqual({ text: '把确认发给我' });
   });
 
   it('keeps bridge agents inside the current lark-channel profile by default', () => {

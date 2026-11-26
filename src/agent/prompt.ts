@@ -95,11 +95,21 @@ export interface BuildAgentPromptInput {
   attachments?: BridgePromptAttachment[];
 }
 
+const GROUP_DELIVERY_RULE = '群里发起的任务，即使只有一位用户，确认、文件和结果也默认留在原群或原话题。'
+  + '经用户授权用工具发送时，优先用 lark-cli im +messages-reply 回复 bridge_context.messageIds 中对应的触发消息；'
+  + '话题内回复时带 --reply-in-thread。'
+  + '没有触发消息时，发到 bridge_context.chatId，保留原话题。'
+  + '“发给我”不等于“私信我”：用户未明确要求私发时，不用 senderId 或 --user-id 作投递目标。'
+  + '原会话发不出，就在那里说明并请用户另选方式，不自动私发。授权链接等敏感内容仍按原私聊规则处理。';
+
 export function buildAgentPrompt(input: BuildAgentPromptInput): string {
+  const instructions = input.context.chatType === 'group'
+    ? [...(input.instructions ?? []), GROUP_DELIVERY_RULE]
+    : input.instructions;
   const sections = [
     promptSection('bridge_context', input.context),
-    input.instructions && input.instructions.length > 0
-      ? promptSection('bridge_instructions', input.instructions)
+    instructions?.length
+      ? promptSection('bridge_instructions', instructions)
       : undefined,
     input.topicContext && input.topicContext.length > 0
       ? promptSection('topic_context', input.topicContext)

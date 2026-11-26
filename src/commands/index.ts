@@ -1532,12 +1532,9 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
       echoCheck,
     });
 
-  // In group / topic chats other members would see the result card. Ack
-  // in-channel, deliver the actual analysis privately to the operator's
-  // open_id (Lark auto-opens the p2p chat with the bot).
   const isP2p = ctx.chatMode === 'p2p';
   if (!isP2p) {
-    await reply(ctx, '🔍 已收到诊断请求，分析结果将私信发给你。');
+    await reply(ctx, '已收到诊断请求，结果摘要会回在这里。');
   }
 
   doctorInFlightProfiles.add(profileKey);
@@ -1605,9 +1602,7 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
         { replyTo: ctx.msg.messageId },
       );
     } else {
-      // Group / topic: buffer to completion, then DM the final card to the
-      // operator. No live streaming — the group should see nothing past the
-      // ack reply above.
+      // Only the check outcome belongs in a shared conversation, not the report or raw echo.
       let state: RunState = initialState;
       let echoText = '';
       for await (const evt of execution.subscribe()) {
@@ -1622,14 +1617,9 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
         if (state.terminal !== 'running') break;
       }
       state = execution.handle.interrupted ? markInterrupted(state) : finalizeIfRunning(state);
-      // Send a one-shot interactive card by open_id. Lark routes it to the
-      // user's p2p chat with the bot (auto-creates it if needed); other
-      // group members never see this payload.
-      await ctx.channel.send(ctx.msg.senderId, {
-        card: renderCard(
-          withDoctorReport(state, doctorReport(formatDoctorEchoStatus(echoText, state))),
-        ),
-      });
+      const status = state.terminal === 'interrupted' ? '已停止'
+        : state.terminal === 'done' && echoText.trim() === 'OK' ? '通过' : '未通过';
+      await reply(ctx, `Agent 连通检查${status}。需要查看详细诊断时，可在私聊主动运行 \`/doctor\`。`);
     }
   } catch (err) {
     log.fail('command', err, { step: 'doctor' });
