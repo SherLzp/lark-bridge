@@ -3,6 +3,16 @@ import type { ChildProcess } from 'node:child_process';
 import { spawnProcess } from '../platform/spawn';
 
 export type RpcObject = Record<string, unknown>;
+type RpcFailure = 'deadline' | 'closed' | 'remote' | 'protocol';
+
+export class StdioRpcError extends Error {
+  constructor(readonly kind: RpcFailure, readonly method: string, readonly nativeCode?: number) {
+    super(kind === 'deadline' ? 'Native RPC timed out'
+      : kind === 'closed' ? 'Native RPC closed'
+        : kind === 'protocol' ? 'Invalid native RPC message'
+          : nativeCode === undefined ? 'Native RPC failed' : `Native RPC failed (${nativeCode})`);
+  }
+}
 
 export function rpcObject(value: unknown): RpcObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -15,6 +25,7 @@ export class StdioRpc {
   private readonly child: ChildProcess;
   private readonly lines: Interface;
   private readonly pending = new Map<number, {
+    method: string;
     resolve(result: RpcObject): void;
     reject(error: Error): void;
     timer: ReturnType<typeof setTimeout>;
@@ -56,25 +67,26 @@ export class StdioRpc {
         clearTimeout(req.timer);
         this.pending.delete(packet.id);
         const code = rpcObject(packet.error).code;
-        if (packet.error || !('result' in packet)) {
-          req.reject(new Error(typeof code === 'number' ? `Native RPC failed (${code})` : 'Native RPC failed'));
-        } else req.resolve(rpcObject(packet.result));
+        if (packet.error) req.reject(new StdioRpcError('remote', req.method,
+          typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined));
+        else if (!('result' in packet)) req.reject(new StdioRpcError('protocol', req.method));
+        else req.resolve(rpcObject(packet.result));
       } catch {
-        this.close();
+        this.close('protocol');
       }
     });
   }
 
   request(method: string, params: RpcObject = {}, timeoutMs = 12_000, onWritten?: () => void): Promise<RpcObject> {
-    if (this.closed) return Promise.reject(new Error('Native RPC closed'));
+    if (this.closed) return Promise.reject(new StdioRpcError('closed', method));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error('Native RPC timed out'));
+        reject(new StdioRpcError('deadline', method));
         this.close();
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, timer });
       if (!this.write({ id, method, params })) this.close();
       else onWritten?.();
     });
@@ -84,14 +96,14 @@ export class StdioRpc {
     return this.write({ method, params });
   }
 
-  close(): void {
+  close(reason: 'closed' | 'protocol' = 'closed'): void {
     if (this.closed) return;
     this.closed = true;
     this.lines.close();
     this.child.stdin?.end();
-    for (const { reject, timer } of this.pending.values()) {
+    for (const { method, reject, timer } of this.pending.values()) {
       clearTimeout(timer);
-      reject(new Error('Native RPC closed'));
+      reject(new StdioRpcError(reason, method));
     }
     this.pending.clear();
     if (this.child.exitCode === null && this.child.signalCode === null) {

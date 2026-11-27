@@ -100,6 +100,14 @@ describe('run card renderer snapshots', () => {
     });
   });
 
+  it('keeps the actual timeout explanation in card and plain-text final replies', () => {
+    const message = 'AGY 达到 4 小时运行上限，任务已停止。';
+    const state = stateFrom([{ type: 'error', message, code: 'agy_run_deadline', terminationReason: 'timeout' }]);
+    expect(renderText(state)).toContain(message);
+    expect(JSON.stringify(renderCard(state))).toContain(message);
+    expect(renderText(state)).not.toContain('0 分钟');
+  });
+
   it('keeps local paths in user-visible cards and text fallbacks', () => {
     const sensitivePath = '/Users/example/private/customer/repo/secret.txt';
     const state = stateFrom([

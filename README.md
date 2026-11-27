@@ -215,6 +215,13 @@ that turn ends. If cancellation races a natural end, the supplement falls
 back to the next normal turn. The original prompt is not resent, and the
 executor does not change.
 
+AGY does not stop at 30 minutes of runtime. Its native watchdog stops a turn
+after 30 minutes without a new execution signal unless an acknowledged tool is
+still running, with a separate 4-hour cap across that run and its continuations.
+An explicitly configured Bridge idle watchdog still applies. The final reply
+distinguishes these timeouts, interruption, and native termination; an
+unconfirmed request is not automatically repeated.
+
 The Lark progress panel uses public notes written by AGY: what it is checking,
 what the evidence showed, and what it will verify next. With tool details hidden,
 the panel still shows those notes, without tool counters or raw reasoning. It

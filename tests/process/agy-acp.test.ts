@@ -223,6 +223,101 @@ describe('native Antigravity ACP', () => {
       prompt: 'restricted', sandbox: 'workspace-write' })).toThrow();
     expect(await h.calls()).toEqual([]);
   });
+
+  it.each(['tool still running', 'recent tool result', 'tool beyond display budget'] as const)(
+    'does not close the original native request at 30 minutes with a %s',
+    async (activity) => {
+      const h = await fixture(activity === 'tool beyond display budget' ? 'past-display-budget' : 'follow-up');
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+      const run = h.agent.run({ runId: 'long-run', cwd: h.cwd, model: 'gemini-4-neon',
+        prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
+      const events: AgentEvent[] = [];
+      const drain = (async () => { for await (const event of run.events) events.push(event); })();
+      try {
+        if (activity === 'tool beyond display budget') {
+          await vi.waitFor(async () => expect((await h.calls()).some(c => c.method === 'fixture/held-tool-sent')).toBe(true));
+          expect(events.filter(e => e.type === 'tool_use')).toHaveLength(128);
+        } else {
+          await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
+        }
+        await vi.advanceTimersByTimeAsync(29 * 60_000);
+        if (activity === 'recent tool result') {
+          await h.finishTool();
+          await vi.waitFor(() => expect(events.some(e => e.type === 'tool_result')).toBe(true));
+        }
+        await vi.advanceTimersByTimeAsync(2 * 60_000);
+        expect(events.some(e => e.type === 'error')).toBe(false);
+        if (activity !== 'recent tool result') await h.finishTool();
+        await h.finishPrompt();
+        await drain;
+        expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+        expect((await h.calls()).filter(c => c.method === 'session/prompt')).toHaveLength(1);
+      } finally {
+        await run.stop();
+        await drain;
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('times out a silent native prompt even after unrelated session and usage notifications', async () => {
+    const h = await fixture('idle-usage');
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+    const run = h.agent.run({ runId: 'idle-run', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const drain = collect(run);
+    try {
+      await vi.waitFor(async () => expect((await h.calls()).some(c => c.method === 'session/prompt')).toBe(true));
+      await vi.advanceTimersByTimeAsync(29 * 60_000);
+      await h.finishTool();
+      await vi.waitFor(async () => expect((await h.calls()).some(c => c.method === 'fixture/noise-sent')).toBe(true));
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      const events = await drain;
+      expect(events.at(-1)).toMatchObject({ type: 'error', terminationReason: 'timeout', code: 'agy_idle_timeout' });
+      expect(events.some(e => e.type === 'final_text')).toBe(false);
+      expect((await h.calls()).filter(c => c.method === 'session/prompt')).toHaveLength(1);
+    } finally {
+      await run.stop();
+      await drain;
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a separate absolute runtime cap while a native tool is still in flight', async () => {
+    const h = await fixture('follow-up');
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+    const run = h.agent.run({ runId: 'hard-cap', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const events: AgentEvent[] = [];
+    const drain = (async () => { for await (const event of run.events) events.push(event); })();
+    try {
+      await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
+      await vi.advanceTimersByTimeAsync(4 * 60 * 60_000 + 1);
+      await drain;
+      expect(events.at(-1)).toMatchObject({ type: 'error', terminationReason: 'timeout', code: 'agy_run_deadline' });
+    } finally {
+      await run.stop();
+      await drain;
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['max_turn_requests', 'agy_max_turn_requests', 'failed'],
+    ['max_tokens', 'agy_max_tokens', 'failed'],
+    ['refusal', 'agy_refusal', 'failed'],
+    ['cancelled', 'agy_native_cancelled', 'interrupted'],
+    ['end_turn', 'agy_empty_reply', 'failed'],
+    ['rpc_error', 'agy_native_rpc_error', 'failed'],
+  ] as const)('classifies ACP termination %s without retrying or exposing diagnostics', async (reason, code, terminationReason) => {
+    const h = await fixture('stop:' + reason);
+    const events = await collect(h.agent.run({ runId: 'run', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 }));
+    expect(events.at(-1)).toMatchObject({ type: 'error', code, terminationReason });
+    expect(events.some(e => e.type === 'final_text')).toBe(false);
+    expect(JSON.stringify(events)).not.toContain('private diagnostic');
+    expect((await h.calls()).filter(c => c.method === 'session/prompt')).toHaveLength(1);
+  });
 });
 
   it.each(['complete', 'cancel'] as const)('streams only safe tool states before %s', async (ending) => {
@@ -415,13 +510,37 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'session/prompt') {
     const update = (sessionId, update) => emit({ method: 'session/update', params: { sessionId, update } });
     const text = (sessionId, sessionUpdate, text) => update(sessionId, { sessionUpdate, content: { type: 'text', text } });
-    if (fault === 'follow-up' || fault === 'follow-up-race') {
+    if (fault?.startsWith('stop:')) {
+      const stopReason = fault.slice(5);
+      if (stopReason === 'rpc_error') return emit({ id, error: { code: -32603, message: 'private diagnostic' } });
+      return emit({ id, result: { stopReason } });
+    }
+    if (fault === 'idle-usage') {
+      let sent = false;
+      const timer = setInterval(() => {
+        if (sent || !existsSync(${JSON.stringify(toolDone)})) return;
+        sent = true;
+        update(params.sessionId, { sessionUpdate: 'usage_update', used: 10 });
+        text('another-session', 'agent_message_chunk', 'private other conversation');
+        capture({ method: 'fixture/noise-sent' });
+      }, 10);
+      heldPrompt = { id, timer, sessionId: params.sessionId };
+      return;
+    }
+    if (fault === 'follow-up' || fault === 'follow-up-race' || fault === 'past-display-budget') {
       if (params.prompt.some(part => part.text === 'follow-up marker')) {
         text(params.sessionId, 'agent_message_chunk', 'updated answer');
         return emit({ id, result: { stopReason: 'end_turn' } });
       }
       text(params.sessionId, 'agent_message_chunk', 'old partial answer');
+      if (fault === 'past-display-budget') {
+        for (let n = 0; n < 128; n++) {
+          const toolCallId = 'completed-' + n;
+          update(params.sessionId, { sessionUpdate: 'tool_call', toolCallId, status: 'completed' });
+        }
+      }
       update(params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'held-tool', status: 'in_progress' });
+      capture({ method: 'fixture/held-tool-sent' });
       const timer = setInterval(() => {
         if (!toolReported && existsSync(${JSON.stringify(toolDone)})) {
           toolReported = true;

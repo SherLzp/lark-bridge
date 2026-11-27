@@ -126,7 +126,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
       return {
         ...state,
         terminal,
-        errorMsg: terminal === 'error' ? evt.message : state.errorMsg,
+        errorMsg: terminal === 'interrupted' ? state.errorMsg : evt.message,
         footer: null,
       };
     }
@@ -171,6 +171,12 @@ export function markIdleTimeout(state: RunState, minutes: number): RunState {
     footer: null,
     idleTimeoutMinutes: minutes,
   };
+}
+
+export function timeoutNotice(state: RunState): string {
+  return state.errorMsg ?? (state.idleTimeoutMinutes === undefined
+    ? '执行超时，已自动终止'
+    : `${state.idleTimeoutMinutes} 分钟无响应,已自动终止`);
 }
 
 export function finalizeIfRunning(state: RunState): RunState {

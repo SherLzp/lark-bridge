@@ -8,12 +8,19 @@ import type { ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from './types';
 import type { AgentModelChoice } from './models';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from './lark-channel-env';
-import { StdioRpc, rpcObject, type RpcObject } from './stdio-rpc';
+import { StdioRpc, StdioRpcError, rpcObject, type RpcObject } from './stdio-rpc';
 
 const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
-const TURN_TIMEOUT_MS = 30 * 60 * 1000;
+const IDLE_MINUTES = 30;
+const RUN_LIMIT_HOURS = 4;
+const TURN_IDLE_TIMEOUT_MS = IDLE_MINUTES * 60_000;
+const RUN_DEADLINE_MS = RUN_LIMIT_HOURS * 60 * 60_000;
 const MAX_PROGRESS_TOOLS = 128;
+// Display and tracking are independent: long runs can pass the card's budget
+// without losing liveness for an acknowledged tool or the safe steer fence.
+const MAX_TRACKED_TOOLS = 1_024;
+const NO_REPLAY = '没有自动重跑，也没有切换模型。';
 const PROGRESS_SERVER = 'lark-bridge-progress';
 const PROGRESS_TOOL = `mcp_${PROGRESS_SERVER}_report_progress`;
 const ACTIVITY_TOOL = `mcp_${PROGRESS_SERVER}_report_activity`;
@@ -51,6 +58,45 @@ function progressToolName(kind: unknown): string {
     case 'search': return '搜索';
     case 'fetch': return '读取外部内容';
     default: return 'Antigravity 工具';
+  }
+}
+
+type AgyFailure = Extract<AgentEvent, { type: 'error' }>;
+function failure(code: string, message: string, terminationReason: AgyFailure['terminationReason'] = 'failed'): AgyFailure {
+  return { type: 'error', code, message: message + NO_REPLAY, terminationReason };
+}
+
+function promptFailure(reason: unknown): AgyFailure {
+  switch (reason) {
+    case 'max_turn_requests':
+      return failure('agy_max_turn_requests', 'AGY 达到本轮请求次数上限，任务未确认完成。');
+    case 'max_tokens':
+      return failure('agy_max_tokens', 'AGY 达到本轮输出上限，任务未确认完成。');
+    case 'refusal':
+      return failure('agy_refusal', 'AGY 返回拒绝，任务未确认完成。');
+    case 'cancelled':
+      return failure('agy_native_cancelled', 'AGY 原生会话已取消，任务未确认完成。', 'interrupted');
+    case 'end_turn':
+      return failure('agy_empty_reply', 'AGY 已结束本轮，但没有返回可确认的最终答复。');
+    default:
+      return failure('agy_no_completion', 'AGY 没有返回有效的结束确认。');
+  }
+}
+
+function requestFailure(error: unknown, stage: string): AgyFailure {
+  if (!(error instanceof StdioRpcError)) return failure('agy_run_failed', `AGY 未能${stage}，任务结果未确认。`);
+  switch (error.kind) {
+    case 'deadline':
+      return error.method === 'session/prompt'
+        ? failure('agy_run_deadline', `AGY 达到 ${RUN_LIMIT_HOURS} 小时运行上限，任务已停止。`, 'timeout')
+        : failure('agy_rpc_timeout', `AGY 在${stage}阶段没有及时回应。`, 'timeout');
+    case 'remote':
+      return failure('agy_native_rpc_error', `AGY 在${stage}阶段返回原生错误${error.nativeCode === undefined
+        ? '' : `（ACP ${error.nativeCode}）`}，任务结果未确认。`);
+    case 'protocol':
+      return failure('agy_protocol_error', `AGY 在${stage}阶段返回了无法处理的协议消息。`);
+    case 'closed':
+      return failure('agy_transport_closed', `与 AGY 执行进程的连接在${stage}阶段中断，任务结果未确认。`);
   }
 }
 
@@ -187,6 +233,9 @@ export class AgyAdapter implements AgentAdapter {
     let cancelRequested = false;
     let unknownToolState = false;
     let toolSequence = 0;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let activityAt = 0;
+    let idleTimedOut = false;
     let followUp: { prompt: string; allowed: () => boolean; settle: (sent: boolean) => void } | undefined;
     let answer = '';
     let stage = '启动';
@@ -209,10 +258,14 @@ export class AgyAdapter implements AgentAdapter {
           turnObserved = true;
           if (followUp) setImmediate(cancelAtCheckpoint);
         }
+        if (update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'plan') {
+          noteActivity();
+        }
         if (update.sessionUpdate === 'agent_message_chunk') {
           const content = rpcObject(update.content);
           if (content.type !== 'text' || typeof content.text !== 'string') return;
           if (answer.length + content.text.length > 256_000) throw new Error('AGY response too large');
+          if (content.text.length) noteActivity();
           answer += content.text;
           return;
         }
@@ -223,8 +276,9 @@ export class AgyAdapter implements AgentAdapter {
           if (!finished) unknownToolState = true;
           return;
         }
+        if (finished || update.status === 'in_progress' || update.status === 'pending') noteActivity();
         let tool = tools.get(callId);
-        if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_PROGRESS_TOOLS) {
+        if (!tool && update.sessionUpdate === 'tool_call' && tools.size < MAX_TRACKED_TOOLS) {
           const publication = publicTool(update);
           tool = {
             id: !publication && toolSequence < MAX_PROGRESS_TOOLS ? `agy-tool-${++toolSequence}` : undefined,
@@ -265,6 +319,34 @@ export class AgyAdapter implements AgentAdapter {
           output: failed ? '工具调用失败' : '工具调用已完成' });
       });
 
+    function clearIdleCheck(): void {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+
+    function scheduleIdleCheck(wait: number): void {
+      idleTimer = setTimeout(() => {
+        idleTimer = undefined;
+        if (!prompting || stopping) return;
+        const remaining = TURN_IDLE_TIMEOUT_MS - (performance.now() - activityAt);
+        if (remaining > 0) {
+          scheduleIdleCheck(Math.ceil(remaining));
+          return;
+        }
+        // An acknowledged native operation can legitimately be silent. The
+        // absolute run deadline still bounds a tool that never finishes.
+        if ([...tools.values()].some(tool => !tool.finished && !tool.publication)) return;
+        idleTimedOut = true;
+        void stop().catch(() => rpc.close());
+      }, wait);
+      idleTimer.unref();
+    }
+
+    function noteActivity(): void {
+      activityAt = performance.now();
+      if (!idleTimer) scheduleIdleCheck(TURN_IDLE_TIMEOUT_MS);
+    }
+
     function cancelAtCheckpoint(): void {
       if (!followUp || stopping || !prompting || !sessionId || cancelRequested) return;
       if (!followUp.allowed()) { settleFollowUp(false); return; }
@@ -290,6 +372,7 @@ export class AgyAdapter implements AgentAdapter {
     const stop = async () => {
       if (!stopping) {
         stopping = true;
+        clearIdleCheck();
         settleFollowUp(false);
         if (prompting && sessionId) {
           if (!cancelRequested) rpc.notify('session/cancel', { sessionId });
@@ -329,7 +412,7 @@ export class AgyAdapter implements AgentAdapter {
           throw new Error('ACP selection changed');
         }
         publish({ type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' });
-        const deadline = Date.now() + TURN_TIMEOUT_MS;
+        const deadline = performance.now() + RUN_DEADLINE_MS;
         let next: typeof followUp;
         do {
           if (stopping) throw new Error('AGY cancelled');
@@ -338,25 +421,30 @@ export class AgyAdapter implements AgentAdapter {
           tools.clear();
           unknownToolState = turnObserved = cancelRequested = false;
           prompting = true;
+          noteActivity();
           const response = await rpc.request('session/prompt', {
             sessionId, prompt: [
               { type: 'text', text: PROGRESS_INSTRUCTION },
               ...(next ? [{ type: 'text', text: CONTINUATION_INSTRUCTION }] : []),
               { type: 'text', text: next?.prompt ?? opts.prompt },
             ],
-          }, Math.max(1, deadline - Date.now()), next ? () => {
+          }, Math.max(1, Math.ceil(deadline - performance.now())), next ? () => {
             // Once written, outcome may be ambiguous on transport failure. Do not enqueue it again.
             settleFollowUp(true);
             publish({ type: 'progress', delta: '补充已交给同一个 AGY 会话。' });
           } : undefined);
           prompting = false;
+          clearIdleCheck();
           if (stopping) throw new Error('AGY cancelled');
           const ended = response.stopReason === 'end_turn';
           // If cancel raced a natural end, do not let that notification hit a new prompt.
           const canContinue = cancelRequested ? response.stopReason === 'cancelled' : ended;
-          next = canContinue && followUp?.allowed() && Date.now() < deadline
+          next = canContinue && followUp?.allowed() && performance.now() < deadline
             ? followUp : undefined;
-          if (!next && (!ended || !answer.trim())) throw new Error('AGY did not finish');
+          if (!next && (!ended || !answer.trim())) {
+            publish(promptFailure(response.stopReason));
+            return;
+          }
         } while (next);
         accepting = false;
         stage = '保存会话';
@@ -364,13 +452,13 @@ export class AgyAdapter implements AgentAdapter {
         publish({ type: 'system', sessionId, model });
         publish({ type: 'final_text', content: answer });
         publish({ type: 'done', sessionId, terminationReason: 'normal' });
-      } catch {
-        const message = stopping ? 'AGY 已停止。'
-          : stage === '接续补充' ? 'AGY 未确认补充处理完成，本次没有自动重发或切换模型。'
-            : `AGY 未能${stage}。本次没有自动切回 Codex。`;
-        publish({ type: 'error', terminationReason: stopping ? 'interrupted' : 'failed', message });
+      } catch (error) {
+        if (idleTimedOut) publish(failure('agy_idle_timeout', `AGY 连续 ${IDLE_MINUTES} 分钟没有新的执行信号，任务已停止。`, 'timeout'));
+        else if (stopping) publish({ type: 'error', terminationReason: 'interrupted', message: 'AGY 已停止。' });
+        else publish(requestFailure(error, stage));
       } finally {
         accepting = false;
+        clearIdleCheck();
         settleFollowUp(false);
         rpc.close();
         events.push(null);
