@@ -1,4 +1,5 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -9,6 +10,13 @@ import { forwardCommentary } from '../../src/bot/commentary';
 import { consumeCotEvents, CotPublisher } from '../../src/bot/cot';
 
 const dirs: string[] = [];
+// Synthetic 128×72 image: red left half, blue right half.
+const VISUAL_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAIAAAABICAIAAACx52pFAAAA0klEQVR4nO3RAQnAQADEsAl5AVMy/z7exGSUg0AVNM99z3Tnu9M9+UEA/UQAw+UHAfQTAQwHAACA6fKDAPqJAIYDAADAdPlBAP1EAMMBAABguvwggH4igOEAAAAwXX4QQD8RwHAAAACYLj8IoJ8IYDgAAABMlx8E0E8EMBwAAACmyw8C6CcCGA4AAADT5QcB9BMBDAcAAIDp8oMA+okAhgMAAMB0+UEA/UQAwwEAAGC6/CCAfiKA4QAAADBdfhBAPxHAcAAAAJguPwignwhgOABxP6U7upU1zUR7AAAAAElFTkSuQmCC', 'base64');
+async function makeCachedImage(root: string, bytes: Buffer = VISUAL_PNG): Promise<string> {
+  const file = join(root, createHash('sha256').update(bytes).digest('hex') + '.png');
+  await writeFile(file, bytes);
+  return file;
+}
 const progressServer = {
   name: 'lark-bridge-progress', command: process.execPath,
   args: [expect.stringMatching(/agy-progress-mcp\.mjs$/)],
@@ -56,6 +64,85 @@ describe('native Antigravity ACP', () => {
       ],
     } });
   });
+
+  it('passes the verified original pixels as a native ACP image block', async () => {
+    const h = await fixture();
+    const image = await makeCachedImage(h.cwd);
+    const events = await collect(h.agent.run({ runId: 'image', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'inspect this image', images: [image], sandbox: 'danger-full-access' }));
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+    const sent = (await h.calls()).find(call => call.method === 'session/prompt');
+    expect(sent?.params).toMatchObject({ prompt: expect.arrayContaining([
+      { type: 'text', text: 'inspect this image' },
+      { type: 'image', mimeType: 'image/png', data: VISUAL_PNG.toString('base64') },
+    ]) });
+    expect(JSON.stringify(events)).not.toContain(VISUAL_PNG.toString('base64'));
+  });
+
+  it.each(['no-image-capability', 'changed-cache', 'symlink-cache', 'authority-changed'] as const)(
+    'does not send a partial text request if image admission fails: %s', async (mode) => {
+      const h = await fixture(mode);
+      const image = await makeCachedImage(h.cwd);
+      if (mode === 'changed-cache') await writeFile(image, 'not original bytes');
+      if (mode === 'symlink-cache') {
+        const replacement = join(h.cwd, 'replacement.png');
+        await writeFile(replacement, VISUAL_PNG);
+        await rm(image);
+        await symlink(replacement, image);
+      }
+      const events = await collect(h.agent.run({ runId: 'invalid-image', cwd: h.cwd, model: 'gemini-4-neon',
+        prompt: 'must not send', images: [image], sandbox: 'danger-full-access',
+        ...(mode === 'authority-changed' ? { stillAuthorized: () => false } : {}) }));
+      expect(events.at(-1)).toMatchObject({ type: 'error' });
+      expect((await h.calls()).some(c => c.method === 'session/prompt')).toBe(false);
+    },
+  );
+
+  it('continues an admitted image on the same ACP session only after the live tool finishes', async () => {
+    const h = await fixture('follow-up');
+    const image = await makeCachedImage(h.cwd);
+    const run = h.agent.run({ runId: 'image-follow-up', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const events: AgentEvent[] = [];
+    const drain = (async () => { for await (const event of run.events) events.push(event); })();
+    try {
+      await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
+      await expect(run.steer!('invalid image', [join(h.cwd, 'not-in-cache.png')])).resolves.toBe(false);
+      expect((await h.calls()).some(c => c.method === 'session/cancel')).toBe(false);
+      const admitted = run.steer!('follow-up marker', [image], () => true);
+      await h.finishTool();
+      await expect(admitted).resolves.toBe(true);
+      await drain;
+      const prompts = (await h.calls()).filter(c => c.method === 'session/prompt');
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.params).toMatchObject({ sessionId: 'agy-new', prompt: expect.arrayContaining([
+        { type: 'image', mimeType: 'image/png', data: VISUAL_PNG.toString('base64') },
+      ]) });
+      expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+    } finally {
+      await run.stop();
+      await drain;
+    }
+  });
+
+  it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('reads actual synthetic pixels through the AGY adapter', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'bridge-native-vision-'));
+    dirs.push(cwd);
+    const file = await makeCachedImage(cwd);
+    const run = new AgyAdapter({ mediaDir: cwd }).run({ runId: 'native-pixels', cwd, model: 'gemini-4-neon',
+      reasoningEffort: 'low', prompt: 'What color is the left half of the attached image? Reply only with the English color word. Do not use tools.',
+      images: [file], sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const deadline = setTimeout(() => void run.stop(), 85_000);
+    try {
+      const events = await collect(run);
+      expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+      expect(events.find(e => e.type === 'final_text')).toMatchObject({ content: expect.stringMatching(/^\s*red[.!]?\s*$/i) });
+      expect(events.some(e => e.type === 'tool_use')).toBe(false);
+    } finally {
+      clearTimeout(deadline);
+      await run.stop();
+    }
+  }, 90_000);
 
   it('replies with only completed, distinct milestones in the source topic while the ACP turn is still open', async () => {
     const h = await fixture('commentary');
@@ -493,7 +580,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if (typeof id !== 'number') return;
   let result = {};
-  if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } };
+  if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {
+    sessionCapabilities: { resume: {}, close: {} }, promptCapabilities: { image: fault !== 'no-image-capability' },
+  } };
   if (method === 'session/new') result = { sessionId: 'agy-new', configOptions: options() };
   if (method === 'session/resume') {
     if (fault === 'broken-session') return emit({ id, error: { code: -32603, message: 'private diagnostic' } });
@@ -640,7 +729,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 `);
   await chmod(binary, 0o700);
   return {
-    cwd, binary, agent: new AgyAdapter({ binary }),
+    cwd, binary, agent: new AgyAdapter({ binary, mediaDir: cwd }),
     finishPrompt: () => writeFile(finish, ''),
     finishTool: () => writeFile(toolDone, ''),
     calls: async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean)

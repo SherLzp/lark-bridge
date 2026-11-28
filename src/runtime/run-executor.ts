@@ -114,6 +114,7 @@ export class RunExecutor {
       modelCatalog: input.modelCatalog,
       ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
       images: input.images,
+      ...(agent.id === 'agy' && input.stillAuthorized ? { stillAuthorized: input.stillAuthorized } : {}),
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
       stopGraceMs: input.stopGraceMs,

@@ -207,8 +207,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const pool = new ProcessPool(() => getMaxConcurrentRuns(controls.cfg));
   const executor = new RunExecutor({ agent, pool, activeRuns });
   const imPaths = resolveAppPaths({ rootDir: dirname(controls.configPath), profile: controls.profile });
+  const mediaDir = deps.appPaths?.mediaDir ?? imPaths.mediaDir;
   const agyAgent = deps.agyAgent ?? new AgyAdapter({
     memory: () => controls.profileConfig.agyMemory,
+    mediaDir,
     lark: {
       profile: imPaths.profile, rootDir: imPaths.rootDir,
       larkCliSourceConfigFile: imPaths.larkCliSourceConfigFile, larkCliConfigDir: imPaths.larkCliConfigDir,
@@ -296,7 +298,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   };
 
   const channel = createLarkChannel(opts);
-  const media = new MediaCache(channel, deps.appPaths?.mediaDir);
+  const media = new MediaCache(channel, mediaDir);
   const scheduler = controls.profileConfig.scheduler && deps.appPaths?.mediaDir
     ? new (await import('../scheduler/runtime')).LocalScheduler({ channel, controls, executor, sessions, sessionCatalog, workspaces }, controls.profileConfig.scheduler,
       join(dirname(deps.appPaths.mediaDir), 'scheduler-endpoint.json'), appSecret)
@@ -853,7 +855,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const agy = Boolean(selectedAgy(controls, msg.chatId));
   if (agy) {
     const denied = !mayRunAgy(controls, emsg) ? '只有机器人所有者和管理员可以发起 AGY 运行。'
-      : !supportsAgyInput(emsg) ? AGY_TEXT_ONLY : undefined;
+      : !supportsAgyInput(emsg) ? AGY_UNSUPPORTED_INPUT : undefined;
     if (denied) {
       await channel.send(msg.chatId, { markdown: denied }, {
         replyTo: msg.messageId, ...(chatMode === 'topic' && threadId ? { replyInThread: true } : {}),
@@ -882,8 +884,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       : [emsg];
     if (instruction && handle?.run.steer && activeRuns.get(scope) === handle) {
       try {
-        const { attachments, promptAttachments, attachmentInstructions, quotes } =
-          await prepareMessageContext(batch, chatMode, channel, media, controls.profileConfig);
+        const { attachments, promptAttachments, attachmentInstructions, quotes, missingImages } =
+          await prepareMessageContext(batch, chatMode, channel, media, controls.profileConfig, !agy);
         if (handle.interrupted) return;
         const images = attachments
           .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
@@ -896,6 +898,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
               && mayRunAgy(controls, message) && (message.chatType === 'p2p'
                 ? canUseDm(controls.profileConfig, controls, message.senderId).ok
                 : canUseGroup(controls.profileConfig, controls, message.chatId, message.senderId).ok))));
+        if (agy && missingImages && stillAuthorized()) {
+          await channel.send(msg.chatId, { markdown: AGY_IMAGE_NOT_READ }, {
+            replyTo: msg.messageId, ...(chatMode === 'topic' && threadId ? { replyInThread: true } : {}),
+          });
+          return;
+        }
         if (stillAuthorized() && await activeRuns.steerFollowUp(
           scope, buildPrompt(batch, promptAttachments, quotes, [], channel.botIdentity, attachmentInstructions), images,
           agy ? stillAuthorized : undefined,
@@ -945,19 +953,19 @@ async function prepareMessageContext(
   channel: LarkChannel,
   media: MediaCache,
   profileConfig: Controls['profileConfig'],
+  includeQuotes = true,
 ) {
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
   // IM file/media events don't carry reliable byte lengths. Waiting for a
   // download to find out holds both new runs and live follow-ups.
-  const attachments = await media.resolve(
-    resourceItems.filter(({ resource }) => resource.type === 'image'),
-    profileConfig.attachments,
-  );
+  const imageRequests = resourceItems.filter(({ resource }) => resource.type === 'image');
+  const attachments = await media.resolve(imageRequests, profileConfig.attachments);
+  const acceptedImages = attachments.filter((a) => a.decision === 'accepted').length;
   const storageBudget = Math.max(
     0,
-    Math.floor(profileConfig.attachments.maxCount) - attachments.filter((a) => a.decision === 'accepted').length,
+    Math.floor(profileConfig.attachments.maxCount) - acceptedImages,
   );
   const stored: BridgePromptStoredAttachment[] = [];
   let omitted = 0;
@@ -1005,13 +1013,13 @@ async function prepareMessageContext(
   // quoted by multiple messages in one batch only fetches once. Filter out
   // ids that are themselves in the batch — those are already in the prompt.
   const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = [
+  const quoteTargets = includeQuotes ? [
     ...new Set(
       batch
         .map((m) => replyQuoteTargetForMessage(m, mode))
         .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
     ),
-  ];
+  ] : [];
   const quotes: QuotedContext[] = [];
   for (const targetId of quoteTargets) {
     const q = await fetchQuotedContext(channel, targetId);
@@ -1027,6 +1035,7 @@ async function prepareMessageContext(
 
   return {
     attachments,
+    missingImages: acceptedImages !== imageRequests.length,
     promptAttachments: [...attachments.map(toPromptAttachment), ...stored],
     attachmentInstructions,
     quotes,
@@ -1046,10 +1055,12 @@ function imModelRoute(controls: Controls, chatId: string) {
   return agy ? { ...agy, modelProvider: 'agy' } : resolveRunModel(profile.agentKind, profile.preferences, chatId);
 }
 
-const AGY_TEXT_ONLY = 'AGY 现在只接收文本，不发送附件、卡片或转发内容。可发纯文本，或切回 Codex。';
+const AGY_UNSUPPORTED_INPUT = 'AGY 接收正文和直接发送的图片或文件。卡片、合并转发、音视频及表情暂不转交。';
+const AGY_IMAGE_NOT_READ = '有图片未能读取或未通过附件限制，本次未发给 AGY。请重发图片或分开发。';
 
 function supportsAgyInput(msg: NormalizedMessage): boolean {
-  return msg.resources.length === 0 && !['interactive', 'merge_forward'].includes(msg.rawContentType);
+  return !['interactive', 'merge_forward'].includes(msg.rawContentType)
+    && msg.resources.every((resource) => resource.type === 'image' || resource.type === 'file');
 }
 
 function mayRunAgy(controls: Controls, msg: NormalizedMessage): boolean {
@@ -1119,8 +1130,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const route = imModelRoute(controls, chatId);
   const modelSelection = JSON.stringify(route);
   const requestedModel = route.model;
+  const accessFor = (msg: NormalizedMessage) => msg.chatType === 'p2p'
+    ? canUseDm(controls.profileConfig, controls, msg.senderId)
+    : canUseGroup(controls.profileConfig, controls, msg.chatId, msg.senderId);
   const mayStartAgy = () => allowsAgy(controls.profileConfig)
-    && batch.every(msg => msg.chatId === chatId && msg.threadId === threadId && mayRunAgy(controls, msg));
+    && batch.every(msg => msg.chatId === chatId && msg.threadId === threadId && mayRunAgy(controls, msg) && accessFor(msg).ok);
   if (agy && (!mayStartAgy() || (mode === 'topic' && !threadId))) {
     await channel.send(chatId, { markdown: '当前身份或话题范围无法通过 AGY 校验，本次未启动。' }, sendOpts);
     return;
@@ -1130,10 +1144,21 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   let attachments: Awaited<ReturnType<typeof prepareMessageContext>>['attachments'] = [];
   if (agy) {
     if (batch.some(msg => !supportsAgyInput(msg))) {
-      await channel.send(chatId, { markdown: AGY_TEXT_ONLY }, sendOpts);
+      await channel.send(chatId, { markdown: AGY_UNSUPPORTED_INPUT }, sendOpts);
       return;
     }
-    prompt = batch.map(msg => msg.content.trim()).filter(Boolean).join('\n\n');
+    if (batch.some(msg => msg.resources.length > 0)) {
+      // Use only material from this batch: no quoted, forwarded or prior-topic attachments.
+      const prepared = await prepareMessageContext(batch, mode, channel, media, profile, false);
+      if (prepared.missingImages) {
+        await channel.send(chatId, { markdown: AGY_IMAGE_NOT_READ }, sendOpts);
+        return;
+      }
+      attachments = prepared.attachments;
+      prompt = buildPrompt(batch, prepared.promptAttachments, [], [], channel.botIdentity, prepared.attachmentInstructions);
+    } else {
+      prompt = batch.map(msg => msg.content.trim()).filter(Boolean).join('\n\n');
+    }
     if (!prompt) {
       await channel.send(chatId, { markdown: '请发一条有正文的消息给 AGY。' }, sendOpts);
       return;
@@ -1166,9 +1191,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyInThread: sendOpts.replyInThread === true,
   });
 
-  const accessFor = (msg: NormalizedMessage) => msg.chatType === 'p2p'
-    ? canUseDm(controls.profileConfig, controls, msg.senderId)
-    : canUseGroup(controls.profileConfig, controls, msg.chatId, msg.senderId);
   const accessDecision = agy ? canRunAdminCommand(profile, controls, firstMsg.senderId) : accessFor(firstMsg);
   const scopeContext: ScopeContext = {
     source: 'im', chatId, actorId: firstMsg.senderId, ...(threadId ? { threadId } : {}),

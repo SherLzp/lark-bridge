@@ -47,6 +47,8 @@ export interface AgentRunOptions {
   modelCatalog?: string;
   serviceTier?: CodexServiceTier;
   images?: readonly string[];
+  /** Recheck the originating IM scope just before an asynchronous native dispatch. */
+  stillAuthorized?: () => boolean;
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
   /**

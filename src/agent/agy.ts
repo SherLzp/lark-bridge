@@ -9,6 +9,7 @@ import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from './type
 import type { AgentModelChoice } from './models';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from './lark-channel-env';
 import { StdioRpc, StdioRpcError, rpcObject, type RpcObject } from './stdio-rpc';
+import { AgyImageError, encodeAgyImages, type AgyImageBlock } from './agy-images';
 
 const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
@@ -133,7 +134,11 @@ async function initialize(rpc: StdioRpc) {
     clientCapabilities: {},
   });
   if (init.protocolVersion !== 1) throw new Error('Unsupported ACP version');
-  return rpcObject(rpcObject(init.agentCapabilities).sessionCapabilities);
+  const capabilities = rpcObject(init.agentCapabilities);
+  return {
+    sessions: rpcObject(capabilities.sessionCapabilities),
+    image: rpcObject(capabilities.promptCapabilities).image === true,
+  };
 }
 
 function option(state: RpcObject, id: string): RpcObject {
@@ -162,7 +167,7 @@ export async function listAgyModels(binary = 'agy'): Promise<AgentModelChoice[]>
   let rpc: StdioRpc | undefined;
   try {
     rpc = new StdioRpc(binary, BASE_ARGS, { cwd, env: agyProcessEnv() });
-    const capabilities = await initialize(rpc);
+    const { sessions: capabilities } = await initialize(rpc);
     if (!capabilities.resume || !capabilities.close) throw new Error('ACP resume and close required');
     let state = await rpc.request('session/new', { cwd, mcpServers: [] });
     const sessionId = nativeId(state.sessionId);
@@ -203,6 +208,7 @@ export class AgyAdapter implements AgentAdapter {
   constructor(private readonly config: {
     binary?: string;
     lark?: LarkChannelEnvContext;
+    mediaDir?: string;
     memory?: () => ProfileConfig['agyMemory'];
   } = {}) {}
 
@@ -212,7 +218,7 @@ export class AgyAdapter implements AgentAdapter {
 
   run(opts: AgentRunOptions): AgentRun {
     if (!opts.cwd || !isAgyModel(opts.model) || opts.sandbox !== 'danger-full-access'
-      || opts.threadId || opts.forkSession || opts.images?.length || opts.modelProvider || opts.serviceTier) {
+      || opts.threadId || opts.forkSession || opts.modelProvider || opts.serviceTier) {
       throw new Error('AGY requires a verified full-access IM workspace and an eligible native model');
     }
     const { cwd, model } = opts;
@@ -227,6 +233,7 @@ export class AgyAdapter implements AgentAdapter {
     });
     let sessionId: string | undefined;
     let accepting = true;
+    let imageCapable = false;
     let prompting = false;
     let stopping = false;
     let turnObserved = false;
@@ -236,7 +243,7 @@ export class AgyAdapter implements AgentAdapter {
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let activityAt = 0;
     let idleTimedOut = false;
-    let followUp: { prompt: string; allowed: () => boolean; settle: (sent: boolean) => void } | undefined;
+    let followUp: { prompt: string; images: AgyImageBlock[]; allowed: () => boolean; settle: (sent: boolean) => void } | undefined;
     let answer = '';
     let stage = '启动';
     const events = new Readable({ objectMode: true, read() {} });
@@ -358,9 +365,17 @@ export class AgyAdapter implements AgentAdapter {
       const allowed = () => {
         try { return stillAuthorized?.() ?? true; } catch { return false; }
       };
-      if (!accepting || stopping || followUp || images?.length || !prompt.trim() || !allowed()) return false;
+      if (!accepting || stopping || followUp || !prompt.trim() || !allowed() || (images?.length && !imageCapable)) return false;
+      let encoded: AgyImageBlock[];
+      try {
+        // Verify the next prompt's images before cancelling the current work.
+        encoded = images?.length ? await encodeAgyImages(images, this.config.mediaDir) : [];
+      } catch {
+        return false;
+      }
+      if (!accepting || stopping || followUp || !allowed()) return false;
       return new Promise(resolve => {
-        followUp = { prompt, allowed, settle: resolve };
+        followUp = { prompt, images: encoded, allowed, settle: resolve };
         publish({ type: 'progress', delta: '收到补充，当前步骤收尾后接续。' });
         setImmediate(cancelAtCheckpoint);
       });
@@ -385,8 +400,18 @@ export class AgyAdapter implements AgentAdapter {
 
     void (async () => {
       try {
-        const capabilities = await initialize(rpc);
+        const { sessions: capabilities, image } = await initialize(rpc);
         if (!capabilities.resume || !capabilities.close) throw new Error('ACP resume and close required');
+        imageCapable = image;
+        if (opts.images?.length && !image) {
+          throw new AgyImageError('agy_image_unsupported', '当前 AGY 接口未声明支持图片，本次未提交文字或图片。');
+        }
+        if (opts.stillAuthorized && !opts.stillAuthorized()) {
+          publish(failure('agy_scope_changed', '当前会话权限已变化，本次未发给 AGY。'));
+          return;
+        }
+        const firstImages = await encodeAgyImages(opts.images ?? [], this.config.mediaDir);
+        if (stopping) throw new Error('AGY cancelled');
         stage = opts.sessionId ? '恢复会话' : '新建会话';
         const state = opts.sessionId
           ? await rpc.request('session/resume', { sessionId: nativeId(opts.sessionId), cwd, mcpServers })
@@ -416,6 +441,10 @@ export class AgyAdapter implements AgentAdapter {
         let next: typeof followUp;
         do {
           if (stopping) throw new Error('AGY cancelled');
+          if (next ? !next.allowed() : opts.stillAuthorized && !opts.stillAuthorized()) {
+            publish(failure('agy_scope_changed', '当前会话的路由或权限已变化，未发送这条请求。'));
+            return;
+          }
           stage = next ? '接续补充' : '执行请求';
           answer = '';
           tools.clear();
@@ -427,6 +456,7 @@ export class AgyAdapter implements AgentAdapter {
               { type: 'text', text: PROGRESS_INSTRUCTION },
               ...(next ? [{ type: 'text', text: CONTINUATION_INSTRUCTION }] : []),
               { type: 'text', text: next?.prompt ?? opts.prompt },
+              ...(next?.images ?? firstImages),
             ],
           }, Math.max(1, Math.ceil(deadline - performance.now())), next ? () => {
             // Once written, outcome may be ambiguous on transport failure. Do not enqueue it again.
@@ -455,6 +485,7 @@ export class AgyAdapter implements AgentAdapter {
       } catch (error) {
         if (idleTimedOut) publish(failure('agy_idle_timeout', `AGY 连续 ${IDLE_MINUTES} 分钟没有新的执行信号，任务已停止。`, 'timeout'));
         else if (stopping) publish({ type: 'error', terminationReason: 'interrupted', message: 'AGY 已停止。' });
+        else if (error instanceof AgyImageError) publish(failure(error.code, error.message));
         else publish(requestFailure(error, stage));
       } finally {
         accepting = false;

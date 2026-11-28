@@ -1220,7 +1220,7 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   }
   const effort = route.reasoningEffort ? ` · ${route.reasoningEffort}` : '';
   if (route.modelProvider === 'agy') {
-    await reply(ctx, `已选 \`${route.model}\`（原生 AGY${effort}）。下一条消息由 AGY 处理，只接续当前群或话题的对话文本，不带附件。选 GPT 或发 \`/model default\` 切回 Codex。`);
+    await reply(ctx, `已选 \`${route.model}\`（原生 AGY${effort}）。新消息可带图片和文件；切换时只接续当前群或话题里的历史对话文字。选 GPT 或发 \`/model default\` 切回 Codex。`);
     return;
   }
   await reply(

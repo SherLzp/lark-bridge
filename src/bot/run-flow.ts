@@ -131,9 +131,9 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   if (agy && (!allowsAgy(input.profileConfig) || !codex || !input.sessionCatalog
     || !isAgyModel(agy.selection?.model) || typeof agy.selection?.reasoningEffort !== 'string'
     || !agy.selection.reasoningEffort.trim() || !['owner', 'allowed-admin'].includes(input.access.reason)
-    || input.attachments.length)) {
+    || input.attachments.some(a => a.kind !== 'image' || a.decision !== 'accepted' || !a.path))) {
     return { ok: false, workspace, rejectReason: { code: 'access-denied',
-      userVisible: '当前会话不符合 AGY 的权限或文本要求，本次未发送给 AGY。' } };
+      userVisible: '当前会话权限或图片校验未通过，本次未发送给 AGY。' } };
   }
 
   let resumeFrom: string | undefined;
@@ -196,7 +196,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
         : resolveRunModel(agentKind, preferences, chatId)),
       serviceTier: !agy && agentKind === 'codex' ? chatServiceTier(preferences, chatId) : undefined,
       images:
-        !agy && input.capability.agentId === 'codex'
+        input.capability.agentId === 'codex'
           ? policy.attachments
               .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
               .map((attachment) => attachment.path)

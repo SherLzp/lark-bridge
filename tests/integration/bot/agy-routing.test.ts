@@ -106,6 +106,35 @@ describe('native AGY model switch in the IM bridge', () => {
     expect(agent.runOptions[0]?.prompt).not.toContain('Already queued for Codex');
   });
 
+  it('routes current images to AGY and keeps ordinary file sources lazy', async () => {
+    const agent = new FakeAgentAdapter({ id: 'agy', events: [
+      [{ type: 'system', sessionId: 'native-agy' }, final('Image and file received'), done],
+    ] });
+    const h = await harness({ codex: fakeCodex([]), agent });
+    await h.command('/model gemini-4-neon', '原生 AGY');
+    const picture = await h.message('', ADMIN, [{ type: 'image', fileKey: 'img_fixture' }]);
+    const id = await h.message('Inspect this image and the attached file', ADMIN, [
+      { type: 'file', fileKey: 'file_fixture', fileName: 'fixture.txt' },
+    ]);
+    await h.waitForReply(id, 'Image and file received');
+    expect(h.downloadResourceToFile).toHaveBeenCalledTimes(1);
+    expect(h.downloadResourceToFile).toHaveBeenCalledWith(picture, 'img_fixture', 'image', expect.any(String));
+    expect(agent.runOptions[0]?.images).toEqual([expect.stringMatching(/\/media\/[0-9a-f]{64}\.png$/)]);
+    expect(agent.runOptions[0]?.prompt).toContain('"storage":"lark-message"');
+    expect(agent.runOptions[0]?.prompt).toContain('"sourceFileKey":"file_fixture"');
+    expect(agent.runOptions[0]?.prompt).toContain('im +messages-resources-download');
+  });
+
+  it('rejects unreadable pictures instead of silently running AGY with text only', async () => {
+    const agent = new FakeAgentAdapter({ id: 'agy' });
+    const h = await harness({ codex: fakeCodex([]), agent });
+    h.downloadResourceToFile.mockRejectedValueOnce(new Error('fixture transfer failed'));
+    await h.command('/model gemini-4-neon', '原生 AGY');
+    const id = await h.message('Inspect this image', ADMIN, [{ type: 'image', fileKey: 'img_fixture' }]);
+    await h.waitForReply(id, '图片未能读取');
+    expect(agent.runOptions).toHaveLength(0);
+  });
+
   it('does not send a blocked Codex history to another provider', async () => {
     const codex = fakeCodex([[nativeCodex('thread-gpt'), final('Codex first'), done]]);
     const agent = new FakeAgentAdapter({ id: 'agy' });
@@ -256,8 +285,13 @@ async function harness(opts: {
   })));
   const handlers = {} as HandlerMap;
   const base = createFakeChannel();
+  const downloadResourceToFile = vi.fn(async (_message: string, _key: string, _type: string, path: string) => {
+    await writeFile(path, 'synthetic');
+    return { contentType: 'image/png' };
+  });
   const channel = {
     ...base,
+    downloadResourceToFile,
     rawClient: { ...base.rawClient, im: { v1: { message: {
       ...base.rawClient.im.v1.message, list: async () => ({ data: { items: [] } }),
     } } } },
@@ -270,16 +304,16 @@ async function harness(opts: {
   };
   mock.channel = channel;
   const bridge = await startChannel({ cfg, controls, agent: codex, agyAgent: opts.agent,
-    sessions, sessionCatalog: catalog, workspaces });
+    sessions, sessionCatalog: catalog, workspaces, appPaths: paths });
   cleanups.push(() => bridge.disconnect());
   let number = 0;
   const receipt = (id: string) => channel.sent.filter(row => (row.options as { replyTo?: string })?.replyTo === id)
     .map(row => (row.content as { markdown?: string }).markdown ?? '').join('\n');
-  const message = async (content: string, senderId = ADMIN) => {
+  const message = async (content: string, senderId = ADMIN, resources: NormalizedMessage['resources'] = []) => {
     const id = 'om_fixture_' + (++number);
     await handlers.message({ chatId: CHAT, chatType: 'group', threadId: TOPIC,
       messageId: id, senderId, content, rawContentType: 'text', mentionedBot: true, mentionAll: false,
-      createTime: Date.now(), resources: [], mentions: [],
+      createTime: Date.now(), resources, mentions: [],
       raw: { sender: { sender_type: 'user' } },
     } as NormalizedMessage);
     return id;
@@ -288,7 +322,7 @@ async function harness(opts: {
     await vi.waitFor(() => expect(receipt(id)).toContain(expected), { timeout: opts.native ? 40_000 : 4_000, interval: 50 });
   };
   return {
-    catalog, codex, workspace: tmp.workspace, message, waitForReply,
+    catalog, codex, workspace: tmp.workspace, message, waitForReply, downloadResourceToFile,
     bound: (agentId: 'codex' | 'agy') => catalog.entries().find(e =>
       e.agentId === agentId && e.status === 'active' && e.scopeId === CHAT + ':' + TOPIC),
     lastReply: () => receipt('om_fixture_' + number),

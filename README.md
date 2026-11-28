@@ -208,10 +208,20 @@ sandbox enabled and uses its native automatic tool approval option
 policy. A restricted profile cannot enable this route, and AGY errors do not
 fall back to Codex.
 
-AGY text follow-ups can continue before the original task finishes. The bridge
+In a current IM request, AGY can receive direct images and files. An image is
+sent as its original, hash-verified ACP image block if the native client
+advertises image support, up to 5 MiB of original image bytes per prompt and
+subject to the profile's existing attachment limits. The bridge rejects a
+request with an unreadable image rather than sending only its text. Other
+direct files stay in the source message and are fetched on demand using the
+current bridge-bound Lark profile. Quoted attachments, cards, merged forwards,
+audio and video are not transferred to AGY.
+
+AGY follow-ups can continue before the original task finishes. The bridge
 waits for observed running tools, uses ACP v1 cancellation when the current
 turn can stop, and submits the supplement in the same session only after
-that turn ends. If cancellation races a natural end, the supplement falls
+that turn ends. New images are validated before cancelling the existing turn.
+If cancellation races a natural end, the supplement falls
 back to the next normal turn. The original prompt is not resent, and the
 executor does not change.
 
