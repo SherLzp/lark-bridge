@@ -16,9 +16,7 @@ import type { AttachmentPolicyOptions } from '../media/attachment';
 const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
 const IDLE_MINUTES = 30;
-const RUN_LIMIT_HOURS = 4;
 const TURN_IDLE_TIMEOUT_MS = IDLE_MINUTES * 60_000;
-const RUN_DEADLINE_MS = RUN_LIMIT_HOURS * 60 * 60_000;
 const MAX_PROGRESS_TOOLS = 128;
 // Display and tracking are independent: long runs can pass the card's budget
 // without losing liveness for an acknowledged tool or the safe steer fence.
@@ -92,9 +90,7 @@ function requestFailure(error: unknown, stage: string): AgyFailure {
   if (!(error instanceof StdioRpcError)) return failure('agy_run_failed', `AGY 未能${stage}，任务结果未确认。`);
   switch (error.kind) {
     case 'deadline':
-      return error.method === 'session/prompt'
-        ? failure('agy_run_deadline', `AGY 达到 ${RUN_LIMIT_HOURS} 小时运行上限，任务已停止。`, 'timeout')
-        : failure('agy_rpc_timeout', `AGY 在${stage}阶段没有及时回应。`, 'timeout');
+      return failure('agy_rpc_timeout', `AGY 在${stage}阶段没有及时回应。`, 'timeout');
     case 'remote':
       return failure('agy_native_rpc_error', `AGY 在${stage}阶段返回原生错误${error.nativeCode === undefined
         ? '' : `（ACP ${error.nativeCode}）`}，任务结果未确认。`);
@@ -348,8 +344,8 @@ export class AgyAdapter implements AgentAdapter {
           scheduleIdleCheck(Math.ceil(remaining));
           return;
         }
-        // An acknowledged native operation can legitimately be silent. The
-        // absolute run deadline still bounds a tool that never finishes.
+        // An acknowledged native operation can legitimately be silent.
+        // Its next update re-arms the watchdog.
         if ([...tools.values()].some(tool => !tool.finished && !tool.publication)) return;
         idleTimedOut = true;
         void stop().catch(() => rpc.close());
@@ -446,7 +442,6 @@ export class AgyAdapter implements AgentAdapter {
           throw new Error('ACP selection changed');
         }
         publish({ type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' });
-        const deadline = performance.now() + RUN_DEADLINE_MS;
         let next: typeof followUp;
         do {
           if (stopping) throw new Error('AGY cancelled');
@@ -469,7 +464,7 @@ export class AgyAdapter implements AgentAdapter {
               { type: 'text', text: next?.prompt ?? opts.prompt },
               ...images,
             ],
-          }, Math.max(1, Math.ceil(deadline - performance.now())), next ? () => {
+          }, null, next ? () => {
             // Once written, outcome may be ambiguous on transport failure. Do not enqueue it again.
             settleFollowUp(true);
             publish({ type: 'progress', delta: '补充已交给同一个 AGY 会话。' });
@@ -480,8 +475,7 @@ export class AgyAdapter implements AgentAdapter {
           const ended = response.stopReason === 'end_turn';
           // If cancel raced a natural end, do not let that notification hit a new prompt.
           const canContinue = cancelRequested ? response.stopReason === 'cancelled' : ended;
-          next = canContinue && followUp?.allowed() && performance.now() < deadline
-            ? followUp : undefined;
+          next = canContinue && followUp?.allowed() ? followUp : undefined;
           if (!next && (!ended || !answer.trim())) {
             publish(promptFailure(response.stopReason));
             return;

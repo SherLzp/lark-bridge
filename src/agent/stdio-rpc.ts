@@ -19,7 +19,7 @@ export function rpcObject(value: unknown): RpcObject {
     ? value as RpcObject : {};
 }
 
-/** A private, bounded stdio client for native protocols. It never logs upstream envelopes. */
+/** A private stdio client for native protocols. It never logs upstream envelopes. */
 export class StdioRpc {
   readonly exited: Promise<void>;
   private readonly child: ChildProcess;
@@ -28,7 +28,7 @@ export class StdioRpc {
     method: string;
     resolve(result: RpcObject): void;
     reject(error: Error): void;
-    timer: ReturnType<typeof setTimeout>;
+    timer?: ReturnType<typeof setTimeout>;
   }>();
   private nextId = 0;
   private closed = false;
@@ -77,11 +77,12 @@ export class StdioRpc {
     });
   }
 
-  request(method: string, params: RpcObject = {}, timeoutMs = 12_000, onWritten?: () => void): Promise<RpcObject> {
+  /** Pass null only for a request whose liveness is managed by the adapter. */
+  request(method: string, params: RpcObject = {}, timeoutMs: number | null = 12_000, onWritten?: () => void): Promise<RpcObject> {
     if (this.closed) return Promise.reject(new StdioRpcError('closed', method));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
         reject(new StdioRpcError('deadline', method));
         this.close();

@@ -407,24 +407,67 @@ describe('native Antigravity ACP', () => {
     }
   });
 
-  it('reports a separate absolute runtime cap while a native tool is still in flight', async () => {
-    const h = await fixture('follow-up');
+  it('still times out an unanswered ACP control request', async () => {
+    const h = await fixture('silent-initialize');
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
-    const run = h.agent.run({ runId: 'hard-cap', cwd: h.cwd, model: 'gemini-4-neon',
+    const run = h.agent.run({ runId: 'control-timeout', cwd: h.cwd, model: 'gemini-4-neon',
       prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
-    const events: AgentEvent[] = [];
-    const drain = (async () => { for await (const event of run.events) events.push(event); })();
+    const drain = collect(run);
     try {
-      await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
-      await vi.advanceTimersByTimeAsync(4 * 60 * 60_000 + 1);
-      await drain;
-      expect(events.at(-1)).toMatchObject({ type: 'error', terminationReason: 'timeout', code: 'agy_run_deadline' });
+      await vi.waitFor(async () => expect((await h.calls()).some(c => c.method === 'initialize')).toBe(true));
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect((await drain).at(-1)).toMatchObject({ type: 'error', terminationReason: 'timeout', code: 'agy_rpc_timeout' });
+      expect((await h.calls()).some(c => c.method === 'session/prompt')).toBe(false);
     } finally {
       await run.stop();
       await drain;
       vi.useRealTimers();
     }
   });
+
+  it.each(['complete', 'continue', 'stop'] as const)(
+    'can %s native work even after the old four-hour cap',
+    async (ending) => {
+      const h = await fixture('follow-up');
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+      const run = h.agent.run({ runId: 'long-active-tool', cwd: h.cwd, model: 'gemini-4-neon',
+        prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
+      const events: AgentEvent[] = [];
+      const drain = (async () => { for await (const event of run.events) events.push(event); })();
+      try {
+        await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
+        // Also exceeds Node's maximum setTimeout delay: there must be no synthetic deadline.
+        await vi.advanceTimersByTimeAsync(31 * 24 * 60 * 60_000);
+        expect(events.some(e => e.type === 'error' || e.type === 'done')).toBe(false);
+        if (ending === 'continue') {
+          const admission = run.steer!('follow-up marker');
+          await h.finishTool();
+          await expect(admission).resolves.toBe(true);
+        } else if (ending === 'complete') {
+          await h.finishTool();
+          await h.finishPrompt();
+        } else {
+          await run.stop();
+        }
+        await drain;
+        expect(events.at(-1)).toMatchObject(ending === 'stop'
+          ? { type: 'error', terminationReason: 'interrupted' }
+          : { type: 'done', sessionId: 'agy-new', terminationReason: 'normal' });
+        const prompts = (await h.calls()).filter(c => c.method === 'session/prompt');
+        expect(prompts).toHaveLength(ending === 'continue' ? 2 : 1);
+        if (ending === 'continue') {
+          expect(prompts[1]?.params).toMatchObject({ sessionId: 'agy-new', prompt: expect.arrayContaining([
+            { type: 'text', text: 'follow-up marker' },
+          ]) });
+          expect(events).toContainEqual({ type: 'final_text', content: 'updated answer' });
+        }
+      } finally {
+        await run.stop();
+        await drain;
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each([
     ['max_turn_requests', 'agy_max_turn_requests', 'failed'],
@@ -617,6 +660,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if (typeof id !== 'number') return;
   let result = {};
+  if (method === 'initialize' && fault === 'silent-initialize') return;
   if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {
     sessionCapabilities: { resume: {}, close: {} }, promptCapabilities: {
       image: fault !== 'no-image-capability', embeddedContext: fault !== 'no-link-capability',
