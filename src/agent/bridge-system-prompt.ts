@@ -1,5 +1,7 @@
 import type { AgentBotIdentity } from './types';
 
+export const BRIDGE_LARGE_FILE_DELIVERY = '交付大文件时优先使用已有、收件人可访问的存储链接。若需上传到云盘，先确认目标目录已获本次授权，保留原访问范围；不创建公开链接，不把未验证可访问的链接当成交付。不确定存储位置时先说明，不连续重试大附件直传。';
+
 export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
 你正在 lark-channel-bridge 里跑：把飞书/Lark 用户消息桥到本地 agent CLI。
@@ -18,7 +20,7 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
 ## 大文件交付
 
-- 交付大文件时优先使用已有、收件人可访问的存储链接。若需上传到云盘，先确认目标目录已获本次授权，保留原访问范围；不创建公开链接，不把未验证可访问的链接当成交付。不确定存储位置时先说明，不连续重试大附件直传。
+- ${BRIDGE_LARGE_FILE_DELIVERY}
 
 ## 本地持久调度
 

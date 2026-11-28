@@ -30,7 +30,7 @@ export interface AttachmentPolicyOptions {
   imageMaxBytes: number;
 }
 
-const DEFAULT_POLICY: AttachmentPolicyOptions = {
+export const DEFAULT_ATTACHMENT_POLICY: AttachmentPolicyOptions = {
   maxCount: 10,
   maxBytes: 100 * 1024 * 1024,
   maxFileBytes: 25 * 1024 * 1024,
@@ -57,7 +57,7 @@ export function normalizeAttachments(
   candidates: readonly AttachmentCandidate[],
   options: Partial<AttachmentPolicyOptions> = {},
 ): NormalizedAttachment[] {
-  const policy = { ...DEFAULT_POLICY, ...options };
+  const policy = { ...DEFAULT_ATTACHMENT_POLICY, ...options };
   let acceptedCount = 0;
   let acceptedBytes = 0;
 

@@ -10,6 +10,8 @@ import type { AgentModelChoice } from './models';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from './lark-channel-env';
 import { StdioRpc, StdioRpcError, rpcObject, type RpcObject } from './stdio-rpc';
 import { AgyImageError, encodeAgyImages, type AgyImageBlock } from './agy-images';
+import { BRIDGE_LARGE_FILE_DELIVERY } from './bridge-system-prompt';
+import type { AttachmentPolicyOptions } from '../media/attachment';
 
 const AGY_MODELS = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const BASE_ARGS = ['acp', '--sandbox', '--include-default-customizations=false'];
@@ -34,7 +36,9 @@ const PROGRESS_INSTRUCTION = '飞书过程面板使用 report_activity，写给�
   + '\n需要在任务结束前告诉用户关键进展时，调用 report_progress，用对方的语言写一两句，Bridge 会回复到原会话。'
   + '只在有改变后续方向的发现、完成有意义的阶段、或遇到需要用户知道或决定的阻塞时发。短任务、例行工具动作、重复信息不发。'
   + '发送前按工作区的文案要求复核实际文字。只写适合发回当前会话的内容，不发思考原文、命令参数、工具输出、私密信息或最终答案。'
-  + '发完继续做已获授权的工作，最终答案仍用正常回复。';
+  + '发完继续做已获授权的工作，最终答案仍用正常回复。'
+  + '\n' + BRIDGE_LARGE_FILE_DELIVERY;
+const LINKED_IMAGE_INSTRUCTION = '这条请求的图片原件可通过附带的本机引用读取。请用原生视觉查看原图，不能仅凭文件名推断；无法读取时明确说明。不要把本机路径当作发给用户的存储链接。';
 const CONTINUATION_INSTRUCTION = '这是同一 AGY 会话的补充指令。接着处理未完成的工作，不要重跑原始请求。'
   + '已完成或结果未确认的外部操作，不要直接重复执行。';
 
@@ -135,9 +139,11 @@ async function initialize(rpc: StdioRpc) {
   });
   if (init.protocolVersion !== 1) throw new Error('Unsupported ACP version');
   const capabilities = rpcObject(init.agentCapabilities);
+  const prompt = rpcObject(capabilities.promptCapabilities);
   return {
     sessions: rpcObject(capabilities.sessionCapabilities),
-    image: rpcObject(capabilities.promptCapabilities).image === true,
+    image: prompt.image === true,
+    imageLinks: prompt.embeddedContext === true,
   };
 }
 
@@ -209,6 +215,7 @@ export class AgyAdapter implements AgentAdapter {
     binary?: string;
     lark?: LarkChannelEnvContext;
     mediaDir?: string;
+    mediaPolicy?: () => AttachmentPolicyOptions;
     memory?: () => ProfileConfig['agyMemory'];
   } = {}) {}
 
@@ -233,7 +240,8 @@ export class AgyAdapter implements AgentAdapter {
     });
     let sessionId: string | undefined;
     let accepting = true;
-    let imageCapable = false;
+    let imageCapable: boolean | undefined;
+    let imageLinks = false;
     let prompting = false;
     let stopping = false;
     let turnObserved = false;
@@ -361,18 +369,21 @@ export class AgyAdapter implements AgentAdapter {
       cancelRequested = rpc.notify('session/cancel', { sessionId });
     }
 
+    const prepareImages = (images: readonly string[] = []): Promise<AgyImageBlock[]> => {
+      if (images.length && !imageCapable) {
+        throw new AgyImageError('agy_image_unsupported', '当前 AGY 接口未声明支持图片，本次未提交文字或图片。');
+      }
+      return encodeAgyImages(images, { mediaDir: this.config.mediaDir, links: imageLinks, policy: this.config.mediaPolicy?.() });
+    };
+
     const steer = async (prompt: string, images?: readonly string[], stillAuthorized?: () => boolean): Promise<boolean> => {
       const allowed = () => {
         try { return stillAuthorized?.() ?? true; } catch { return false; }
       };
-      if (!accepting || stopping || followUp || !prompt.trim() || !allowed() || (images?.length && !imageCapable)) return false;
-      let encoded: AgyImageBlock[];
-      try {
-        // Verify the next prompt's images before cancelling the current work.
-        encoded = images?.length ? await encodeAgyImages(images, this.config.mediaDir) : [];
-      } catch {
-        return false;
-      }
+      if (!accepting || stopping || followUp || !prompt.trim() || !allowed() || (images?.length && imageCapable === undefined)) return false;
+      // A bad attachment is a permanent rejection, not a reason to replay
+      // the supplement after the current work. Verify before cancelling.
+      const encoded = images?.length ? await prepareImages(images) : [];
       if (!accepting || stopping || followUp || !allowed()) return false;
       return new Promise(resolve => {
         followUp = { prompt, images: encoded, allowed, settle: resolve };
@@ -400,17 +411,15 @@ export class AgyAdapter implements AgentAdapter {
 
     void (async () => {
       try {
-        const { sessions: capabilities, image } = await initialize(rpc);
+        const { sessions: capabilities, image, imageLinks: supportsLinks } = await initialize(rpc);
         if (!capabilities.resume || !capabilities.close) throw new Error('ACP resume and close required');
         imageCapable = image;
-        if (opts.images?.length && !image) {
-          throw new AgyImageError('agy_image_unsupported', '当前 AGY 接口未声明支持图片，本次未提交文字或图片。');
-        }
+        imageLinks = supportsLinks;
         if (opts.stillAuthorized && !opts.stillAuthorized()) {
           publish(failure('agy_scope_changed', '当前会话权限已变化，本次未发给 AGY。'));
           return;
         }
-        const firstImages = await encodeAgyImages(opts.images ?? [], this.config.mediaDir);
+        const firstImages = await prepareImages(opts.images);
         if (stopping) throw new Error('AGY cancelled');
         stage = opts.sessionId ? '恢复会话' : '新建会话';
         const state = opts.sessionId
@@ -451,12 +460,14 @@ export class AgyAdapter implements AgentAdapter {
           unknownToolState = turnObserved = cancelRequested = false;
           prompting = true;
           noteActivity();
+          const images = next?.images ?? firstImages;
           const response = await rpc.request('session/prompt', {
             sessionId, prompt: [
               { type: 'text', text: PROGRESS_INSTRUCTION },
               ...(next ? [{ type: 'text', text: CONTINUATION_INSTRUCTION }] : []),
+              ...(images.some(block => block.type === 'resource_link') ? [{ type: 'text', text: LINKED_IMAGE_INSTRUCTION }] : []),
               { type: 'text', text: next?.prompt ?? opts.prompt },
-              ...(next?.images ?? firstImages),
+              ...images,
             ],
           }, Math.max(1, Math.ceil(deadline - performance.now())), next ? () => {
             // Once written, outcome may be ambiguous on transport failure. Do not enqueue it again.

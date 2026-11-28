@@ -208,14 +208,16 @@ sandbox enabled and uses its native automatic tool approval option
 policy. A restricted profile cannot enable this route, and AGY errors do not
 fall back to Codex.
 
-In a current IM request, AGY can receive direct images and files. An image is
-sent as its original, hash-verified ACP image block if the native client
-advertises image support, up to 5 MiB of original image bytes per prompt and
-subject to the profile's existing attachment limits. The bridge rejects a
-request with an unreadable image rather than sending only its text. Other
-direct files stay in the source message and are fetched on demand using the
-current bridge-bound Lark profile. Quoted attachments, cards, merged forwards,
-audio and video are not transferred to AGY.
+In a current IM request, AGY can receive direct images and files. The Bridge
+checks each image's original hash and the profile's existing attachment limits.
+It sends up to 5 MiB inline; images beyond that transport budget use a verified
+local original-file reference if the native interface supports it. An invalid
+image is reported, not sent as a text-only prompt or silently queued as a
+follow-up. Other direct files stay in the source message and are fetched on
+demand using the current bridge-bound Lark profile. Quoted attachments, cards,
+merged forwards, audio and video are not transferred to AGY. For large
+deliverables, prefer a storage link the recipient can open; a local image
+reference is not a recipient-facing link.
 
 AGY follow-ups can continue before the original task finishes. The bridge
 waits for observed running tools, uses ACP v1 cancellation when the current

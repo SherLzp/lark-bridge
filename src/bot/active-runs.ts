@@ -1,4 +1,4 @@
-import type { AgentRun } from '../agent/types';
+import { AgentInputRejected, type AgentRun } from '../agent/types';
 
 export interface RunHandle {
   run: AgentRun;
@@ -98,7 +98,8 @@ export class ActiveRuns {
     try {
       return stillAuthorized ? await run.steer(prompt, images, stillAuthorized)
         : await run.steer(prompt, images);
-    } catch {
+    } catch (error) {
+      if (error instanceof AgentInputRejected) throw error;
       return false;
     }
   }

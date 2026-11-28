@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgyAdapter, listAgyModels } from '../../src/agent/agy';
 import type { AgentEvent } from '../../src/agent/types';
@@ -79,10 +80,11 @@ describe('native Antigravity ACP', () => {
     expect(JSON.stringify(events)).not.toContain(VISUAL_PNG.toString('base64'));
   });
 
-  it.each(['no-image-capability', 'changed-cache', 'symlink-cache', 'authority-changed'] as const)(
+  it.each(['no-image-capability', 'no-link-capability', 'changed-cache', 'symlink-cache', 'authority-changed'] as const)(
     'does not send a partial text request if image admission fails: %s', async (mode) => {
       const h = await fixture(mode);
-      const image = await makeCachedImage(h.cwd);
+      const image = await makeCachedImage(h.cwd, mode === 'no-link-capability'
+        ? Buffer.concat([VISUAL_PNG, Buffer.alloc(7 * 1024 * 1024)]) : VISUAL_PNG);
       if (mode === 'changed-cache') await writeFile(image, 'not original bytes');
       if (mode === 'symlink-cache') {
         const replacement = join(h.cwd, 'replacement.png');
@@ -94,6 +96,7 @@ describe('native Antigravity ACP', () => {
         prompt: 'must not send', images: [image], sandbox: 'danger-full-access',
         ...(mode === 'authority-changed' ? { stillAuthorized: () => false } : {}) }));
       expect(events.at(-1)).toMatchObject({ type: 'error' });
+      if (mode === 'no-link-capability') expect(events.at(-1)).toMatchObject({ code: 'agy_image_link_unsupported' });
       expect((await h.calls()).some(c => c.method === 'session/prompt')).toBe(false);
     },
   );
@@ -107,7 +110,7 @@ describe('native Antigravity ACP', () => {
     const drain = (async () => { for await (const event of run.events) events.push(event); })();
     try {
       await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
-      await expect(run.steer!('invalid image', [join(h.cwd, 'not-in-cache.png')])).resolves.toBe(false);
+      await expect(run.steer!('invalid image', [join(h.cwd, 'not-in-cache.png')])).rejects.toMatchObject({ code: 'agy_image_unavailable' });
       expect((await h.calls()).some(c => c.method === 'session/cancel')).toBe(false);
       const admitted = run.steer!('follow-up marker', [image], () => true);
       await h.finishTool();
@@ -125,19 +128,53 @@ describe('native Antigravity ACP', () => {
     }
   });
 
+  it('steers a large verified image by reference after the tool checkpoint', async () => {
+    const h = await fixture('follow-up');
+    // Wire-only fixture to exercise the same size as a long image received from IM.
+    const bytes = Buffer.concat([VISUAL_PNG, Buffer.alloc(7 * 1024 * 1024)]);
+    const image = await makeCachedImage(h.cwd, bytes);
+    const run = h.agent.run({ runId: 'linked-follow-up', cwd: h.cwd, model: 'gemini-4-carbon',
+      prompt: 'original request', sandbox: 'danger-full-access', stopGraceMs: 0 });
+    const events: AgentEvent[] = [];
+    const drain = (async () => { for await (const event of run.events) events.push(event); })();
+    try {
+      await vi.waitFor(() => expect(events.some(e => e.type === 'tool_use')).toBe(true));
+      const receipt = run.steer!('follow-up marker', [image], () => true);
+      await h.finishTool();
+      expect(await receipt).toBe(true);
+      await drain;
+      const prompts = (await h.calls()).filter(c => c.method === 'session/prompt');
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.params).toMatchObject({ sessionId: 'agy-new', prompt: expect.arrayContaining([
+        { type: 'resource_link', uri: pathToFileURL(await realpath(image)).href, mimeType: 'image/png', name: basename(image), size: bytes.length },
+      ]) });
+      expect(JSON.stringify(prompts[1])).not.toContain('"data"');
+      expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+    } finally {
+      await run.stop();
+      await drain;
+    }
+  });
+
   it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('reads actual synthetic pixels through the AGY adapter', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'bridge-native-vision-'));
     dirs.push(cwd);
-    const file = await makeCachedImage(cwd);
-    const run = new AgyAdapter({ mediaDir: cwd }).run({ runId: 'native-pixels', cwd, model: 'gemini-4-neon',
-      reasoningEffort: 'low', prompt: 'What color is the left half of the attached image? Reply only with the English color word. Do not use tools.',
+    // An opt-in probe can supply a locally generated large synthetic PNG whose
+    // top band is red on the left. This exercises the actual link carrier.
+    const largeFixture = process.env.BRIDGE_TEST_LARGE_IMAGE_FIXTURE;
+    const file = await makeCachedImage(cwd, largeFixture ? await readFile(largeFixture) : VISUAL_PNG);
+    const run = new AgyAdapter({ mediaDir: cwd }).run({ runId: 'native-pixels', cwd,
+      model: largeFixture ? 'gemini-4-carbon' : 'gemini-4-neon',
+      reasoningEffort: 'low', prompt: largeFixture
+        ? 'Inspect the linked synthetic picture with native vision. What color is the left half of the solid band at the top? Reply only with the English color word.'
+        : 'What color is the left half of the attached image? Reply only with the English color word. Do not use tools.',
       images: [file], sandbox: 'danger-full-access', stopGraceMs: 0 });
     const deadline = setTimeout(() => void run.stop(), 85_000);
     try {
       const events = await collect(run);
       expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
       expect(events.find(e => e.type === 'final_text')).toMatchObject({ content: expect.stringMatching(/^\s*red[.!]?\s*$/i) });
-      expect(events.some(e => e.type === 'tool_use')).toBe(false);
+      if (!largeFixture) expect(events.some(e => e.type === 'tool_use')).toBe(false);
     } finally {
       clearTimeout(deadline);
       await run.stop();
@@ -581,7 +618,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (typeof id !== 'number') return;
   let result = {};
   if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {
-    sessionCapabilities: { resume: {}, close: {} }, promptCapabilities: { image: fault !== 'no-image-capability' },
+    sessionCapabilities: { resume: {}, close: {} }, promptCapabilities: {
+      image: fault !== 'no-image-capability', embeddedContext: fault !== 'no-link-capability',
+    },
   } };
   if (method === 'session/new') result = { sessionId: 'agy-new', configOptions: options() };
   if (method === 'session/resume') {

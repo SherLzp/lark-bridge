@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { NormalizedMessage } from '@larksuite/channel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as agy from '../../../src/agent/agy';
+import { AgyImageError } from '../../../src/agent/agy-images';
 import { CodexAppServerAdapter } from '../../../src/agent/codex/app-server';
 import { buildAgentPrompt } from '../../../src/agent/prompt';
 import type { AgentAdapter, AgentEvent } from '../../../src/agent/types';
@@ -181,6 +182,28 @@ describe('native AGY model switch in the IM bridge', () => {
     }
     await h.waitForReply(first, 'Updated answer');
     expect(agent.runs).toHaveLength(1);
+  });
+
+  it('replies to a rejected live image supplement without retrying it as a queued run', async () => {
+    const steer = vi.fn(async () => { throw new AgyImageError('agy_image_unavailable', '图片缓存不可用，请重新发送。'); });
+    const agent = new FakeAgentAdapter({ id: 'agy', holdOpen: true, followUpMode: 'continue', steer,
+      events: [[{ type: 'system', sessionId: 'native-agy' }, final('Original run finished')]] });
+    const h = await harness({ codex: fakeCodex([]), agent });
+    await h.command('/model gemini-4-neon', '原生 AGY');
+    const initial = await h.message('Continue working');
+    await vi.waitFor(() => expect(agent.runs).toHaveLength(1), { timeout: 2_000 });
+    try {
+      const supplement = await h.message('Inspect this while working', ADMIN, [{ type: 'image', fileKey: 'img_fixture' }]);
+      await h.waitForReply(supplement, '图片缓存不可用');
+      expect(h.lastReply()).toContain('未排队');
+    } finally {
+      agent.runs[0]?.complete();
+    }
+    await h.waitForReply(initial, 'Original run finished');
+    // Give the existing in-memory flush scheduler a chance to expose a replay.
+    await new Promise(resolve => setTimeout(resolve, 700));
+    expect(agent.runOptions).toHaveLength(1);
+    expect(steer).toHaveBeenCalledTimes(1);
   });
 
   it('never replaces native bindings or falls back when AGY fails', async () => {

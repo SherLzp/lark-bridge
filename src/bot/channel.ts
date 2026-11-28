@@ -20,7 +20,7 @@ import {
   type BridgePromptStoredAttachment,
   type BridgePromptTopicMessage,
 } from '../agent/prompt';
-import type { AgentAdapter, AgentEvent, AgentRun } from '../agent/types';
+import { AgentInputRejected, type AgentAdapter, type AgentEvent, type AgentRun } from '../agent/types';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
@@ -211,6 +211,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const agyAgent = deps.agyAgent ?? new AgyAdapter({
     memory: () => controls.profileConfig.agyMemory,
     mediaDir,
+    mediaPolicy: () => controls.profileConfig.attachments,
     lark: {
       profile: imPaths.profile, rootDir: imPaths.rootDir,
       larkCliSourceConfigFile: imPaths.larkCliSourceConfigFile, larkCliConfigDir: imPaths.larkCliConfigDir,
@@ -876,6 +877,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const handle = running && (running.run.followUpMode === 'continue') === agy ? running : undefined;
   const followUpCwd = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default;
   const followUpGeneration = sessionCatalog?.generationFor(scope);
+  const followUpLimits = JSON.stringify(controls.profileConfig.attachments);
   const deliver = async () => {
     // /stop and /new must win even while a quote or attachment is downloading.
     if (handle?.interrupted) return;
@@ -883,6 +885,15 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       ? [...pending.cancel(scope), emsg]
       : [emsg];
     if (instruction && handle?.run.steer && activeRuns.get(scope) === handle) {
+      const stillAuthorized = () => !handle.interrupted && routeUnchanged() && activeRuns.get(scope) === handle
+        && (!agy || (allowsAgy(controls.profileConfig)
+          && sessionCatalog?.generationFor(scope) === followUpGeneration
+          && (workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default) === followUpCwd
+          && JSON.stringify(controls.profileConfig.attachments) === followUpLimits
+          && batch.every(message => admittedToAgy.get(message) === true && supportsAgyInput(message)
+            && mayRunAgy(controls, message) && (message.chatType === 'p2p'
+              ? canUseDm(controls.profileConfig, controls, message.senderId).ok
+              : canUseGroup(controls.profileConfig, controls, message.chatId, message.senderId).ok))));
       try {
         const { attachments, promptAttachments, attachmentInstructions, quotes, missingImages } =
           await prepareMessageContext(batch, chatMode, channel, media, controls.profileConfig, !agy);
@@ -890,14 +901,6 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         const images = attachments
           .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
           .map((attachment) => attachment.absPath);
-        const stillAuthorized = () => !handle.interrupted && routeUnchanged() && activeRuns.get(scope) === handle
-          && (!agy || (allowsAgy(controls.profileConfig)
-            && sessionCatalog?.generationFor(scope) === followUpGeneration
-            && (workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default) === followUpCwd
-            && batch.every(message => admittedToAgy.get(message) === true && supportsAgyInput(message)
-              && mayRunAgy(controls, message) && (message.chatType === 'p2p'
-                ? canUseDm(controls.profileConfig, controls, message.senderId).ok
-                : canUseGroup(controls.profileConfig, controls, message.chatId, message.senderId).ok))));
         if (agy && missingImages && stillAuthorized()) {
           await channel.send(msg.chatId, { markdown: AGY_IMAGE_NOT_READ }, {
             replyTo: msg.messageId, ...(chatMode === 'topic' && threadId ? { replyInThread: true } : {}),
@@ -918,6 +921,15 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
           return;
         }
       } catch (err) {
+        if (err instanceof AgentInputRejected) {
+          log.warn('intake', 'follow-up-rejected', { scope, code: err.code });
+          if (stillAuthorized()) {
+            await channel.send(msg.chatId, { markdown: `${err.message} 这批补充未排队，Bridge 没有中断原任务。` }, {
+              replyTo: msg.messageId, ...(chatMode === 'topic' && threadId ? { replyInThread: true } : {}),
+            });
+          }
+          return;
+        }
         log.warn('intake', 'follow-up-prepare-failed', { scope, err: String(err) });
       }
     }

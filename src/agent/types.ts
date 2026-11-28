@@ -33,6 +33,11 @@ export type AgentEvent =
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';
 
+/** A permanent, user-safe input rejection. It must not be queued as a retry. */
+export class AgentInputRejected extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
+
 export interface AgentRunOptions {
   runId: string;
   prompt: string;
