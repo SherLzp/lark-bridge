@@ -163,11 +163,15 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/timeout [N\|off\|default]` | Set or clear the current session idle watchdog |
 | `/ps` | List local bridge processes |
 | `/exit <id\|#>` | Stop a bridge process |
-| `/reconnect` | Force a WebSocket reconnect |
+| `/reconnect` | Stop active runs and reconnect the profile |
 | `/doctor [description]` | Run low-sensitive diagnostics |
 | `/help` | Help card |
 
 DMs do not require an @ mention. Groups and topic groups require `@bot` by default; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
+
+After a network drop, the SDK reconnects only the WebSocket. Active Agent runs
+and messages already queued by the Bridge stay in place. This is separate from
+an operator-requested profile reconnect or service restart.
 
 Confirmations, files, and results from group tasks stay in their original chat
 or topic, even in a one-person group. Delivery failures are reported there

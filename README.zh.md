@@ -163,11 +163,14 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/timeout [N\|off\|default]` | 设置或清除当前会话的 idle watchdog |
 | `/ps` | 列出本机 bridge 进程 |
 | `/exit <id\|#>` | 停止指定 bridge 进程 |
-| `/reconnect` | 强制 WebSocket 重连 |
+| `/reconnect` | 停止正在运行的任务，并重新连接当前 profile |
 | `/doctor [描述]` | 执行低敏诊断 |
 | `/help` | 帮助卡片 |
 
 私聊不需要 @。群和话题群默认必须 `@bot`；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
+
+网络断开后，SDK 只恢复飞书长连接。正在运行的任务和已经进 Bridge 队列的消息不受这次
+重连影响。手动重连 profile 或重启服务是另外的操作。
 
 群内发起的任务，确认、文件和结果默认回原群或话题，单人群也一样。发送失败时在原会话说明，
 不会自动改发私聊。群内 `/doctor` 只回检查摘要，详细诊断由用户在私聊主动发起。
