@@ -236,7 +236,10 @@ watchdog stops a turn only after 30 minutes without a new execution signal and
 no acknowledged tool still running. An explicitly configured Bridge idle
 watchdog still applies, and `/stop` can still cancel a run. The final reply
 distinguishes timeouts, interruption, and native termination; an unconfirmed
-request is not automatically repeated.
+request is not automatically repeated. A terminal AGY provider HTTP error is
+reported as a failure, even when AGY sends the warning as text and ends the ACP
+turn. The bridge does not post a completion marker or replace the existing
+session binding on that failure.
 
 The Lark progress panel uses public notes written by AGY: what it is checking,
 what the evidence showed, and what it will verify next. With tool details hidden,

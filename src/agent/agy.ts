@@ -86,6 +86,15 @@ function promptFailure(reason: unknown): AgyFailure {
   }
 }
 
+function terminalProviderStatus(answer: string): number | undefined {
+  // AGY 1.5 can report a provider failure as an ACP text warning followed by
+  // end_turn. Match only the terminal status line, not mentions in the reply.
+  const text = answer.trimEnd();
+  const line = text.slice(text.lastIndexOf('\n') + 1);
+  const code = /^⚠\uFE0F? [A-Z][A-Z0-9_]* \(code ([45][0-9]{2})\): \S[^\r\n]*$/u.exec(line)?.[1];
+  return code === undefined ? undefined : Number(code);
+}
+
 function requestFailure(error: unknown, stage: string): AgyFailure {
   if (!(error instanceof StdioRpcError)) return failure('agy_run_failed', `AGY 未能${stage}，任务结果未确认。`);
   switch (error.kind) {
@@ -443,6 +452,7 @@ export class AgyAdapter implements AgentAdapter {
         }
         publish({ type: 'progress', delta: 'AGY 会话已就绪，开始处理请求。' });
         let next: typeof followUp;
+        let upstreamStatus: number | undefined;
         do {
           if (stopping) throw new Error('AGY cancelled');
           if (next ? !next.allowed() : opts.stillAuthorized && !opts.stillAuthorized()) {
@@ -473,17 +483,28 @@ export class AgyAdapter implements AgentAdapter {
           clearIdleCheck();
           if (stopping) throw new Error('AGY cancelled');
           const ended = response.stopReason === 'end_turn';
+          upstreamStatus = ended ? terminalProviderStatus(answer) : undefined;
           // If cancel raced a natural end, do not let that notification hit a new prompt.
-          const canContinue = cancelRequested ? response.stopReason === 'cancelled' : ended;
+          const canContinue = upstreamStatus === undefined && (cancelRequested ? response.stopReason === 'cancelled' : ended);
           next = canContinue && followUp?.allowed() ? followUp : undefined;
-          if (!next && (!ended || !answer.trim())) {
+          if (upstreamStatus === undefined && !next && (!ended || !answer.trim())) {
             publish(promptFailure(response.stopReason));
             return;
           }
         } while (next);
         accepting = false;
         stage = '保存会话';
-        await rpc.request('session/close', { sessionId }, 5_000);
+        try {
+          await rpc.request('session/close', { sessionId }, 5_000);
+        } catch (error) {
+          // Cleanup must not replace the already observed provider failure.
+          if (upstreamStatus === undefined) throw error;
+        }
+        if (stopping) throw new Error('AGY cancelled');
+        if (upstreamStatus !== undefined) {
+          publish(failure('agy_upstream_http_error', `AGY 模型服务返回 HTTP ${upstreamStatus}，这轮没有完成。`));
+          return;
+        }
         publish({ type: 'system', sessionId, model });
         publish({ type: 'final_text', content: answer });
         publish({ type: 'done', sessionId, terminationReason: 'normal' });

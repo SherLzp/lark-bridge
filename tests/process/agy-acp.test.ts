@@ -485,6 +485,34 @@ describe('native Antigravity ACP', () => {
     expect(JSON.stringify(events)).not.toContain('private diagnostic');
     expect((await h.calls()).filter(c => c.method === 'session/prompt')).toHaveLength(1);
   });
+
+  it.each([
+    ['upstream-404', 404],
+    ['upstream-503-close-error', 503],
+  ] as const)('does not report a terminal %s warning as an end_turn success', async (fault, status) => {
+    const h = await fixture(fault);
+    const events = await collect(h.agent.run({ runId: 'upstream-failure', cwd: h.cwd, model: 'gemini-4-carbon',
+      prompt: 'original request', sessionId: 'agy-previous', sandbox: 'danger-full-access' }));
+    expect(events.at(-1)).toMatchObject({ type: 'error', code: 'agy_upstream_http_error', terminationReason: 'failed',
+      message: expect.stringContaining(`HTTP ${status}`) });
+    expect(events.some(event => event.type === 'final_text' || event.type === 'done')).toBe(false);
+    expect(JSON.stringify(events)).not.toContain('private diagnostic');
+    const calls = await h.calls();
+    expect(calls.filter(c => c.method === 'session/prompt')).toHaveLength(1);
+    expect(calls.filter(c => c.method === 'session/close')).toEqual([
+      { method: 'session/close', params: { sessionId: 'agy-previous' } },
+    ]);
+  });
+
+  it.each(['quoted-upstream-warning', 'recovered-upstream-warning'])(
+    'retains a successful reply with a %s', async (fault) => {
+      const h = await fixture(fault);
+      const events = await collect(h.agent.run({ runId: 'quoted-warning', cwd: h.cwd, model: 'gemini-4-carbon',
+        prompt: 'inspect logs', sandbox: 'danger-full-access' }));
+      expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+      expect(events).toContainEqual({ type: 'final_text', content: expect.stringContaining('NOT_FOUND (code 404)') });
+    },
+  );
 });
 
   it.each(['complete', 'cancel'] as const)('streams only safe tool states before %s', async (ending) => {
@@ -679,6 +707,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     result = { configOptions: options() };
   }
+  if (method === 'session/close' && fault === 'upstream-503-close-error') {
+    return emit({ id, error: { code: -32603, message: 'private close error' } });
+  }
   if (method === 'session/prompt') {
     const update = (sessionId, update) => emit({ method: 'session/update', params: { sessionId, update } });
     const text = (sessionId, sessionUpdate, text) => update(sessionId, { sessionUpdate, content: { type: 'text', text } });
@@ -686,6 +717,20 @@ createInterface({ input: process.stdin }).on('line', line => {
       const stopReason = fault.slice(5);
       if (stopReason === 'rpc_error') return emit({ id, error: { code: -32603, message: 'private diagnostic' } });
       return emit({ id, result: { stopReason } });
+    }
+    const notFound = '⚠ NOT_FOUND (code 404): private diagnostic';
+    if (fault === 'upstream-404' || fault === 'upstream-503-close-error') {
+      // AGY 1.5 can append its own warning to partial assistant output,
+      // then signal end_turn. Split the warning across chunks as well.
+      text(params.sessionId, 'agent_message_chunk', 'Work in progress.\\n\\n⚠ ');
+      text(params.sessionId, 'agent_message_chunk', fault === 'upstream-404'
+        ? notFound.slice(2) : 'UNAVAILABLE (code 503): private diagnostic');
+      return emit({ id, result: { stopReason: 'end_turn' } });
+    }
+    if (fault === 'quoted-upstream-warning' || fault === 'recovered-upstream-warning') {
+      text(params.sessionId, 'agent_message_chunk', fault === 'quoted-upstream-warning' ? '> ' + notFound : notFound);
+      if (fault === 'recovered-upstream-warning') text(params.sessionId, 'agent_message_chunk', '\\n\\nThe request recovered.');
+      return emit({ id, result: { stopReason: 'end_turn' } });
     }
     if (fault === 'idle-usage') {
       let sent = false;

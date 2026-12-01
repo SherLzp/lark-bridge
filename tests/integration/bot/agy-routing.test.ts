@@ -221,6 +221,26 @@ describe('native AGY model switch in the IM bridge', () => {
     expect(h.bound('codex')?.threadId).toBe('thread-gpt');
   });
 
+  it('sends an AGY upstream failure without a completion marker and keeps the existing session', async () => {
+    const agent = new FakeAgentAdapter({ id: 'agy', events: [
+      [{ type: 'system', sessionId: 'native-agy' }, final('Verified checkpoint'), done],
+      [{ type: 'error', code: 'agy_upstream_http_error', terminationReason: 'failed', message: 'AGY returned HTTP 404' }],
+      [{ type: 'system', sessionId: 'native-agy' }, final('Continued from the checkpoint'), done],
+    ] });
+    const codex = fakeCodex([]);
+    const h = await harness({ codex, agent });
+    await h.command('/model gemini-4-carbon', '原生 AGY');
+    await h.turn('Create a checkpoint', 'Verified checkpoint');
+    const checkpoint = h.bound('agy');
+    await h.command('Extend the work', 'HTTP 404', { wait: true });
+    expect(h.lastReply()).not.toContain('🏁 Over');
+    expect(h.bound('agy')).toEqual(checkpoint);
+    await h.turn('Continue from the checkpoint', 'Continued from the checkpoint');
+    expect(agent.runOptions).toHaveLength(3);
+    expect(agent.runOptions[2]).toMatchObject({ sessionId: 'native-agy', model: 'gemini-4-carbon' });
+    expect(codex.runOptions).toHaveLength(0);
+  });
+
   // Opt in to billed native inference. Only Lark transport is simulated; no
   // history, configuration files or users from the running service are used.
   it.runIf(process.env.BRIDGE_TEST_NATIVE_AGENTS === '1')('switches real Codex → native Gemini and Opus models → real Codex', async () => {
