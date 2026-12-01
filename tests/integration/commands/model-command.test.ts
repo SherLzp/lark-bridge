@@ -461,10 +461,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       model_provider: override('model_provider') ?? 'hybrid', model_providers: { hybrid: {}, deepseek_native: {}, secondary: {} } } }
     : r.method === 'account/rateLimits/read' ? { accountId: 'private-account',
       rateLimits: { primary: { usedPercent: 18, windowDurationMins: 10080 } } }
-    : r.method === 'experimentalFeature/list' ? { data: [
+    : r.method === 'experimentalFeature/list' ? r.params.cursor === 'features-2' ? { data: [
       { name: 'fast_mode', enabled: true },
       { name: 'ultrafast_mode', enabled: !existsSync(${JSON.stringify(join(rootDir, 'disable-ultrafast'))}) },
-    ], nextCursor: null }
+    ], nextCursor: null } : { data: [], nextCursor: 'features-2' }
     : r.method === 'model/list' ? {
       data: override('model_provider') === 'deepseek_native'
         ? [{ ...models[0], model: 'deepseek-flash', serviceTiers: [] }]

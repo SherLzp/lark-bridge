@@ -7,6 +7,7 @@ import { mergeProcessEnv, spawnProcess } from '../../platform/spawn';
 import type { AgentModelCatalog, ModelRoute } from '../models';
 
 const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const FEATURE_PAGE_SIZE = 200;
 
 /** Opt in to a configured provider without replacing Codex's native/default catalog. */
 async function appendLocalProviderModels(catalog: AgentModelCatalog, home: string): Promise<void> {
@@ -56,7 +57,8 @@ export function readCodexModelCatalog(
     });
     const lines = createInterface({ input: child.stdout! });
     const catalog: AgentModelCatalog = { models: [], providers: [] };
-    const cursors = new Set<string>();
+    const featureCursors = new Set<string>();
+    const modelCursors = new Set<string>();
     let provider = 'openai';
     let modelCatalog: string | undefined;
     let id = 0;
@@ -102,17 +104,26 @@ export function readCodexModelCatalog(
           }
           catalog.providers = ['openai', ...Object.keys(result.config?.model_providers ?? {})];
           if (typeof result.config?.model === 'string') catalog.defaultModel = result.config.model;
-          if (speedRoute) request('experimentalFeature/list', { limit: 200 });
+          if (speedRoute) request('experimentalFeature/list', { limit: FEATURE_PAGE_SIZE });
           else request('model/list', { limit: 100, includeHidden: false });
         } else if (method === 'experimentalFeature/list') {
           if (!Array.isArray(result.data)) throw new Error('Invalid Codex feature list');
-          catalog.enabledSpeeds = [];
+          catalog.enabledSpeeds ??= [];
           for (const feature of result.data) {
             if (feature?.enabled !== true) continue;
             if (feature.name === 'fast_mode') catalog.enabledSpeeds.push('fast');
             if (feature.name === 'ultrafast_mode') catalog.enabledSpeeds.push('ultrafast');
           }
-          request('model/list', { limit: 100, includeHidden: false });
+          const cursor = result.nextCursor;
+          if (cursor == null) {
+            request('model/list', { limit: 100, includeHidden: false });
+          } else {
+            if (typeof cursor !== 'string' || !cursor || featureCursors.has(cursor)) {
+              throw new Error('Invalid Codex feature pagination');
+            }
+            featureCursors.add(cursor);
+            request('experimentalFeature/list', { limit: FEATURE_PAGE_SIZE, cursor });
+          }
         } else {
           if (!Array.isArray(result.data)) throw new Error('Invalid Codex model list');
           for (const model of result.data) {
@@ -136,10 +147,10 @@ export function readCodexModelCatalog(
               ...(modelCatalog ? { modelCatalog } : {}) });
           }
           if (result.nextCursor) {
-            if (typeof result.nextCursor !== 'string' || cursors.has(result.nextCursor)) {
+            if (typeof result.nextCursor !== 'string' || modelCursors.has(result.nextCursor)) {
               throw new Error('Invalid Codex model pagination');
             }
-            cursors.add(result.nextCursor);
+            modelCursors.add(result.nextCursor);
             request('model/list', { limit: 100, includeHidden: false, cursor: result.nextCursor });
           } else finish();
         }

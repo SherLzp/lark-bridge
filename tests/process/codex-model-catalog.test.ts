@@ -31,6 +31,25 @@ describe('native Codex model discovery', () => {
     await expect(readCodexModelCatalog({ binaryPath: fixture.binary }, fixture.root, fixture.root)).rejects.toThrow(mode === 'exit' ? 'exited early' : 'Cannot read Codex');
   });
 
+  it('collects speed flags across feature pages before reading the model pages', async () => {
+    const fixture = await fakeServer('ok');
+    const catalog = await readCodexModelCatalog({ binaryPath: fixture.binary }, fixture.root, fixture.root,
+      { model: 'first', modelProvider: 'custom' });
+    expect(catalog.enabledSpeeds).toEqual(['fast', 'ultrafast']);
+    expect(catalog.models.map(model => model.model)).toEqual(['first', 'second']);
+    const rows = (await readFile(fixture.record, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(rows.slice(3).map(row => [row.method, row.params.cursor])).toEqual([
+      ['experimentalFeature/list', undefined], ['experimentalFeature/list', 'page-2'],
+      ['model/list', undefined], ['model/list', 'page-2'],
+    ]);
+  });
+
+  it.each(['repeat-feature', 'malformed-feature'])('fails closed on %s pagination', async mode => {
+    const fixture = await fakeServer(mode);
+    await expect(readCodexModelCatalog({ binaryPath: fixture.binary }, fixture.root, fixture.root,
+      { model: 'first', modelProvider: 'custom' })).rejects.toThrow('Cannot read Codex');
+  });
+
   it('times out a silent server', async () => {
     const fixture = await fakeServer('silent');
     vi.useFakeTimers();
@@ -59,6 +78,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   let result = {};
   if (r.method === 'config/read') result = { config: { model_provider: 'custom',
     model_providers: { custom: { api_key: 'DO_NOT_RETURN' } }, model_catalog_json: '/configured/models.json' } };
+  if (r.method === 'experimentalFeature/list') result = {
+    data: [{ name: r.params.cursor ? 'ultrafast_mode' : 'fast_mode', enabled: true }],
+    nextCursor: mode === 'malformed-feature' ? 2 : !r.params.cursor || mode === 'repeat-feature' ? 'page-2' : null,
+  };
   if (r.method === 'model/list') result = { data: [
     { model: r.params.cursor ? 'second' : 'first', defaultReasoningEffort: 'high',
       supportedReasoningEfforts: mode === 'malformed' ? null : [{ reasoningEffort: 'high' }] },
