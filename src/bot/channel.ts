@@ -59,6 +59,7 @@ import type { ScopeContext } from '../policy/run-policy';
 import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
 import { TaskBridge } from '../task/bridge';
+import { MailNotifyBridge } from '../mail/notify';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
@@ -300,6 +301,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     respectProxyEnv: true,
   };
 
+  let mailNotify: MailNotifyBridge | undefined;
   const channel = createLarkChannel(opts);
   const media = new MediaCache(channel, mediaDir);
   const scheduler = controls.profileConfig.scheduler && deps.appPaths?.mediaDir
@@ -450,6 +452,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         log.info('ws', 'reconnected');
       }
       consecutiveReconnects = 0;
+      mailNotify?.requestCatchUp('ws-reconnected');
     },
     // Classify common WS errors into the `network` phase so /doctor and grep
     // can find them without scanning generic `ws.fail` entries.
@@ -516,6 +519,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   taskBridge?.attach();
   controls.task = taskBridge;
 
+  mailNotify = deps.appPaths?.mediaDir
+    ? new MailNotifyBridge({
+        channel,
+        configPath: join(dirname(deps.appPaths.mediaDir), 'mail-notify.json'),
+      })
+    : undefined;
+  mailNotify?.attach();
+
   await channel.connect();
   const ownerRefresh = createOwnerRefreshController({
     controls,
@@ -536,6 +547,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     });
   }
   await taskBridge?.start();
+  mailNotify?.triggerStartupCatchUp();
   try { await scheduler?.start(); }
   catch { log.warn('scheduler', 'startup-failed', { profile: controls.profile }); }
   log.info('ws', 'connected', {
@@ -558,9 +570,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // reconnect would be surprising.
       meetingManager?.dispose();
       controls.meeting = undefined;
-      await scheduler?.close();
-      await taskBridge?.dispose();
+      const teardownResults = await Promise.allSettled([
+        scheduler?.close(),
+        taskBridge?.dispose(),
+        mailNotify?.dispose(),
+      ]);
       controls.task = undefined;
+      for (const [idx, result] of teardownResults.entries()) {
+        if (result.status === 'rejected') {
+          log.fail('disconnect', result.reason, { step: `teardown-${idx}` });
+        }
+      }
       pending.cancelAll();
       const [disconnectResult, stopAllResult, ...flushResults] = await Promise.allSettled([
         channel.disconnect(),
