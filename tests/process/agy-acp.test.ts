@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -504,16 +504,105 @@ describe('native Antigravity ACP', () => {
     ]);
   });
 
-  it.each(['quoted-upstream-warning', 'recovered-upstream-warning'])(
+  it.each(['quoted-upstream-warning', 'recovered-upstream-warning', 'quoted-executor-warning'])(
     'retains a successful reply with a %s', async (fault) => {
       const h = await fixture(fault);
       const events = await collect(h.agent.run({ runId: 'quoted-warning', cwd: h.cwd, model: 'gemini-4-carbon',
         prompt: 'inspect logs', sandbox: 'danger-full-access' }));
       expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
-      expect(events).toContainEqual({ type: 'final_text', content: expect.stringContaining('NOT_FOUND (code 404)') });
+      expect(events).toContainEqual({
+        type: 'final_text',
+        content: expect.stringContaining(fault === 'quoted-executor-warning' ? 'MODEL_PLACEHOLDER_M535' : 'NOT_FOUND (code 404)'),
+      });
     },
   );
-});
+
+  it('recovers a transient MODEL_PLACEHOLDER lookup miss on a fresh ACP process with the same session and model', async () => {
+    const h = await fixture('transient-model-placeholder');
+    const events = await collect(h.agent.run({
+      runId: 'recover-model-key', cwd: h.cwd, model: 'gemini-4-neon', reasoningEffort: 'xhigh',
+      prompt: 'publish the six remaining upgrade posts', sessionId: 'agy-previous', sandbox: 'danger-full-access',
+    }));
+    expect(events.at(-1)).toMatchObject({ type: 'done', sessionId: 'agy-previous', terminationReason: 'normal' });
+    expect(events.filter(e => e.type === 'final_text')).toEqual([
+      { type: 'final_text', content: 'Completed remaining six posts cleanly.' },
+    ]);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'activity', title: '恢复中断的 AGY 会话', source: 'agent',
+    }));
+    expect(JSON.stringify(events)).not.toContain('MODEL_PLACEHOLDER_M535');
+    const calls = await h.calls();
+    const resumes = calls.filter(c => c.method === 'session/resume');
+    expect(resumes).toHaveLength(2);
+    expect(resumes.map(c => (c.params as { sessionId?: string })?.sessionId)).toEqual(['agy-previous', 'agy-previous']);
+    const prompts = calls.filter(c => c.method === 'session/prompt');
+    expect(prompts).toHaveLength(2);
+    expect(JSON.stringify(prompts[1]?.params)).not.toContain('publish the six remaining upgrade posts');
+    expect(JSON.stringify(prompts[1]?.params)).toContain('模型映射瞬时刷新异常中断');
+  });
+
+  it('fails closed without completion markers when MODEL_PLACEHOLDER recovery exhausts or a non-placeholder executor error occurs', async () => {
+    for (const [fault, expectedCode] of [
+      ['persistent-model-placeholder', 'agy_model_key_error'],
+      ['executor-error', 'agy_executor_error'],
+    ] as const) {
+      const h = await fixture(fault);
+      const events = await collect(h.agent.run({
+        runId: fault, cwd: h.cwd, model: 'gemini-4-neon', reasoningEffort: 'xhigh',
+        prompt: 'original request', sessionId: 'agy-previous', sandbox: 'danger-full-access',
+      }));
+      expect(events.at(-1)).toMatchObject({ type: 'error', code: expectedCode, terminationReason: 'failed' });
+      expect(events.some(event => event.type === 'final_text' || event.type === 'done')).toBe(false);
+      expect(JSON.stringify(events)).not.toContain('MODEL_PLACEHOLDER_M535');
+      expect(JSON.stringify(events)).not.toContain('private diagnostic');
+      const prompts = (await h.calls()).filter(c => c.method === 'session/prompt');
+      expect(prompts).toHaveLength(fault === 'persistent-model-placeholder' ? 3 : 1);
+    }
+  });
+
+  it('keeps a native subagent turn alive past 30 minutes while subagent steps or ACP server generation progress, then times out after 30 minutes of silence', async () => {
+    const h = await fixture('subagent-liveness');
+    const staleLog = join(h.appDataDir, 'brain', 'subagent-stale-old', '.system_generated', 'logs', 'transcript.jsonl');
+    await mkdir(join(h.appDataDir, 'brain', 'subagent-stale-old', '.system_generated', 'logs'), { recursive: true });
+    await writeFile(staleLog, '{"step":0}\n');
+    await mkdir(join(h.appDataDir, 'log'), { recursive: true });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+    const subagentSteps = join(h.appDataDir, 'brain', 'subagent-active-1', '.system_generated', 'steps', '1');
+    const run = h.agent.run({
+      runId: 'subagent-long-run', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'inspect connections via subagent', sandbox: 'danger-full-access', stopGraceMs: 0,
+    });
+    const events: AgentEvent[] = [];
+    const drain = (async () => { for await (const event of run.events) events.push(event); })();
+    try {
+      await vi.waitFor(() => expect(events.some(e => e.type === 'tool_result')).toBe(true));
+      await vi.advanceTimersByTimeAsync(25 * 60_000);
+      await mkdir(subagentSteps, { recursive: true });
+      await writeFile(join(subagentSteps, 'output.txt'), 'captured screenshot 1\n');
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      while (vi.getTimerCount() === 0) await new Promise(resolve => setImmediate(resolve));
+      expect(events.some(e => e.type === 'error' || e.type === 'done')).toBe(false);
+
+      // Next 31 minutes: no new step file, but the ACP Go server logs subagent streamGenerateContent.
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      const pidCall = (await h.calls()).find(c => typeof (c as { pid?: unknown }).pid === 'number') as { pid?: number } | undefined;
+      expect(pidCall?.pid).toEqual(expect.any(Number));
+      const acpLog = join(h.appDataDir, 'log', `acp-server-20261206_000000-${pidCall!.pid}.log`);
+      await writeFile(acpLog, 'boot\nv1internal:streamGenerateContent?alt=sse\n');
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      while (vi.getTimerCount() === 0) await new Promise(resolve => setImmediate(resolve));
+      expect(events.some(e => e.type === 'error' || e.type === 'done')).toBe(false);
+
+      // Now let everything go silent for another 31 minutes: watchdog must stop it despite staleLog existing.
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      await drain;
+      expect(events.at(-1)).toMatchObject({ type: 'error', code: 'agy_idle_timeout', terminationReason: 'timeout' });
+    } finally {
+      await run.stop();
+      await drain;
+      vi.useRealTimers();
+    }
+  });
 
   it.each(['complete', 'cancel'] as const)('streams only safe tool states before %s', async (ending) => {
     const h = await fixture('progress');
@@ -641,6 +730,7 @@ describe('native Antigravity ACP', () => {
       }
     },
   );
+});
 
 async function collect(run: ReturnType<AgyAdapter['run']>): Promise<AgentEvent[]> {
   const result: AgentEvent[] = [];
@@ -654,16 +744,25 @@ async function fixture(fault?: string) {
   dirs.push(cwd);
   const log = join(cwd, 'calls.jsonl');
   const binary = join(cwd, 'agy.cjs');
+  const appDataDir = join(cwd, 'app-data');
+  const counterFile = join(cwd, 'spawn-count');
   const finish = join(cwd, 'finish-prompt');
   const toolDone = join(cwd, 'finish-tool');
   await writeFile(log, '');
   await writeFile(binary, `#!/usr/bin/env node
 const { createInterface } = require('node:readline');
-const { appendFileSync, existsSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
 const fault = ${JSON.stringify(fault)};
 const log = ${JSON.stringify(log)};
+const appDataDir = ${JSON.stringify(appDataDir)};
+const counterFile = ${JSON.stringify(counterFile)};
+const spawnIndex = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8')) + 1 : 1;
+writeFileSync(counterFile, String(spawnIndex));
 const capture = v => appendFileSync(log, JSON.stringify(v) + '\\n');
-capture({ argv: process.argv.slice(2) });
+capture({ argv: process.argv.slice(2), pid: process.pid });
+if (fault === 'subagent-liveness' && existsSync(appDataDir + '/log')) {
+  writeFileSync(appDataDir + '/log/acp-server-20261206_000000-' + process.pid + '.log', 'boot\\n');
+}
 const pick = (id, currentValue, values) => ({ id, type: 'select', currentValue, options: values.map(value => ({ value })) });
 let model = 'gemini-4-neon';
 let thought = 'low';
@@ -731,6 +830,40 @@ createInterface({ input: process.stdin }).on('line', line => {
       text(params.sessionId, 'agent_message_chunk', fault === 'quoted-upstream-warning' ? '> ' + notFound : notFound);
       if (fault === 'recovered-upstream-warning') text(params.sessionId, 'agent_message_chunk', '\\n\\nThe request recovered.');
       return emit({ id, result: { stopReason: 'end_turn' } });
+    }
+    if (fault === 'quoted-executor-warning') {
+      text(params.sessionId, 'agent_message_chunk', '> ⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found');
+      return emit({ id, result: { stopReason: 'end_turn' } });
+    }
+    if (fault === 'transient-model-placeholder' || fault === 'persistent-model-placeholder') {
+      if (fault === 'transient-model-placeholder' && spawnIndex >= 2) {
+        text(params.sessionId, 'agent_message_chunk', 'Completed remaining six posts cleanly.');
+        return emit({ id, result: { stopReason: 'end_turn' } });
+      }
+      text(params.sessionId, 'agent_message_chunk', 'Publishing remaining posts...\\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found');
+      return emit({ id, result: { stopReason: 'end_turn' } });
+    }
+    if (fault === 'executor-error') {
+      text(params.sessionId, 'agent_message_chunk', 'Partial progress\\n⚠️ agent executor error: private diagnostic crash');
+      return emit({ id, result: { stopReason: 'end_turn' } });
+    }
+    if (fault === 'subagent-liveness') {
+      const subUri = 'file://' + appDataDir + '/brain/subagent-active-1/.system_generated/logs/transcript.jsonl';
+      const staleUri = 'file://' + appDataDir + '/brain/subagent-stale-old/.system_generated/logs/transcript.jsonl';
+      update(params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'invoke-sub-1', status: 'in_progress' });
+      update(params.sessionId, {
+        sessionUpdate: 'tool_call_update', toolCallId: 'invoke-sub-1', status: 'completed',
+        rawOutput: 'Referenced ' + staleUri + '\\nCreated the following subagent:\\n{"conversationId": "subagent-active-1", "logAbsoluteUri": "' + subUri + '"}',
+      });
+      const timer = setInterval(() => {
+        if (!existsSync(${JSON.stringify(finish)})) return;
+        clearInterval(timer);
+        heldPrompt = undefined;
+        text(params.sessionId, 'agent_message_chunk', 'Subagent outreach completed.');
+        emit({ id, result: { stopReason: 'end_turn' } });
+      }, 10);
+      heldPrompt = { id, timer, sessionId: params.sessionId };
+      return;
     }
     if (fault === 'idle-usage') {
       let sent = false;
@@ -857,7 +990,8 @@ createInterface({ input: process.stdin }).on('line', line => {
 `);
   await chmod(binary, 0o700);
   return {
-    cwd, binary, agent: new AgyAdapter({ binary, mediaDir: cwd }),
+    cwd, appDataDir, binary,
+    agent: new AgyAdapter({ binary, mediaDir: cwd, appDataDir, recoveryDelaysMs: [10, 20] }),
     finishPrompt: () => writeFile(finish, ''),
     finishTool: () => writeFile(toolDone, ''),
     calls: async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean)

@@ -232,14 +232,18 @@ back to the next normal turn. The original prompt is not resent, and the
 executor does not change.
 
 AGY runs and their continuations have no fixed wall-clock limit. The AGY idle
-watchdog stops a turn only after 30 minutes without a new execution signal and
-no acknowledged tool still running. An explicitly configured Bridge idle
+watchdog stops a turn only after 30 minutes without a new execution signal, no
+acknowledged tool still running, and no active native subagent, background task,
+or child process progress. An explicitly configured Bridge idle
 watchdog still applies, and `/stop` can still cancel a run. The final reply
 distinguishes timeouts, interruption, and native termination; an unconfirmed
-request is not automatically repeated. A terminal AGY provider HTTP error is
-reported as a failure, even when AGY sends the warning as text and ends the ACP
-turn. The bridge does not post a completion marker or replace the existing
-session binding on that failure.
+request is not automatically repeated. A terminal AGY provider HTTP error or
+agent executor error is reported as a failure rather than a normal completion,
+even when AGY sends the warning as text and ends the ACP turn; transient
+`unknown model key MODEL_PLACEHOLDER_*` refresh misses perform up to two bounded
+in-session continuations on a fresh ACP process with the same session and model
+before failing closed without posting a completion marker or replacing the
+existing session binding.
 
 The Lark progress panel uses public notes written by AGY: what it is checking,
 what the evidence showed, and what it will verify next. With tool details hidden,

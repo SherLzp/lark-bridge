@@ -24,6 +24,10 @@ export class StdioRpc {
   readonly exited: Promise<void>;
   private readonly child: ChildProcess;
   private readonly lines: Interface;
+
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
   private readonly pending = new Map<number, {
     method: string;
     resolve(result: RpcObject): void;

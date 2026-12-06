@@ -221,10 +221,14 @@ describe('native AGY model switch in the IM bridge', () => {
     expect(h.bound('codex')?.threadId).toBe('thread-gpt');
   });
 
-  it('sends an AGY upstream failure without a completion marker and keeps the existing session', async () => {
+  it.each([
+    ['agy_upstream_http_error', 'AGY returned HTTP 404', 'HTTP 404'],
+    ['agy_executor_error', 'AGY 执行器内部报错，这轮没有完成。没有自动重跑，也没有切换模型。', '执行器内部报错'],
+    ['agy_model_key_error', 'AGY 模型映射瞬时失效且恢复未成功，这轮没有完成。没有自动重跑，也没有切换模型。', '模型映射瞬时失效'],
+  ] as const)('sends an AGY %s failure without a completion marker and keeps the existing session', async (code, message, needle) => {
     const agent = new FakeAgentAdapter({ id: 'agy', events: [
       [{ type: 'system', sessionId: 'native-agy' }, final('Verified checkpoint'), done],
-      [{ type: 'error', code: 'agy_upstream_http_error', terminationReason: 'failed', message: 'AGY returned HTTP 404' }],
+      [{ type: 'error', code, terminationReason: 'failed', message }],
       [{ type: 'system', sessionId: 'native-agy' }, final('Continued from the checkpoint'), done],
     ] });
     const codex = fakeCodex([]);
@@ -232,7 +236,7 @@ describe('native AGY model switch in the IM bridge', () => {
     await h.command('/model gemini-4-carbon', '原生 AGY');
     await h.turn('Create a checkpoint', 'Verified checkpoint');
     const checkpoint = h.bound('agy');
-    await h.command('Extend the work', 'HTTP 404', { wait: true });
+    await h.command('Extend the work', needle, { wait: true });
     expect(h.lastReply()).not.toContain('🏁 Over');
     expect(h.bound('agy')).toEqual(checkpoint);
     await h.turn('Continue from the checkpoint', 'Continued from the checkpoint');
