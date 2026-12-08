@@ -224,6 +224,19 @@ describe('native Antigravity ACP', () => {
     }
   });
 
+  it('recognizes only the bridge publications inside AGY 1.5.26 MCP calls', async () => {
+    const h = await fixture('wrapped-progress');
+    const events = await collect(h.agent.run({ runId: 'wrapped', cwd: h.cwd, model: 'gemini-4-neon',
+      prompt: 'check the sample records', sandbox: 'danger-full-access' }));
+    expect(events.filter(e => e.type === 'activity' || e.type === 'text')).toEqual([
+      { type: 'activity', title: 'Checking dates', detail: 'Comparing both periods.', source: 'agent' },
+      { type: 'text', delta: 'Dates confirmed.\n\n', progressId: 'agy-milestone-1' },
+      { type: 'activity', title: 'Records checked', source: 'agent' },
+    ]);
+    expect(JSON.stringify(events)).not.toContain('private');
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+  });
+
   it('does not add tool counts between the model’s public progress notes', async () => {
     const h = await fixture('rolling-activity');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
@@ -909,6 +922,31 @@ createInterface({ input: process.stdin }).on('line', line => {
     text(params.sessionId, 'agent_message_chunk', 'test ');
     text(params.sessionId, 'agent_message_chunk', 'reply');
     result = { stopReason: 'end_turn' };
+    if (fault === 'wrapped-progress') {
+      const wrapped = (toolCallId, ToolName, Arguments) => {
+        const input = { ServerName: 'lark-bridge-progress', ToolName, Arguments };
+        return { toolCallId, name: 'call_mcp_tool', kind: 'execute', title: 'private native title',
+          args: input, rawInput: input };
+      };
+      const pair = (call, completion = call, status = 'completed') => {
+        update(params.sessionId, { ...call, sessionUpdate: 'tool_call', status: 'in_progress' });
+        update(params.sessionId, { ...completion, sessionUpdate: 'tool_call_update', status });
+      };
+      pair(wrapped('panel', 'report_activity', { title: 'Checking dates', detail: 'Comparing both periods.' }));
+      pair(wrapped('milestone', 'report_progress', { message: 'Dates confirmed.' }));
+      const note = wrapped('rejected', 'report_activity', { title: 'private note' });
+      pair(note, note, 'failed');
+      const foreign = { ...note, toolCallId: 'foreign', rawInput: { ...note.rawInput, ServerName: 'other-server' } };
+      pair(foreign);
+      pair({ ...note, toolCallId: 'other-method', name: 'ordinary_tool' });
+      pair(wrapped('other-target', 'other_tool', { title: 'private note' }));
+      pair({ ...note, toolCallId: 'changed' }, { ...foreign, toolCallId: 'changed' });
+      pair({ ...note, toolCallId: 'changed-tool' }, wrapped('changed-tool', 'report_progress', { message: 'private' }));
+      pair({ ...note, toolCallId: 'changed-sparse' }, { toolCallId: 'changed-sparse', rawInput: foreign.rawInput });
+      pair({ ...note, toolCallId: 'bad-data', rawInput: { ...note.rawInput, Arguments: 'private' } });
+      pair(wrapped('sparse', 'report_activity', { title: 'Records checked' }), { toolCallId: 'sparse' });
+      pair(wrapped('duplicate', 'report_progress', { message: ' Dates confirmed. ' }), { toolCallId: 'duplicate' });
+    }
     if (fault === 'rolling-activity') {
       const send = (u) => update(params.sessionId, u);
       const publicNote = { name: 'mcp_lark-bridge-progress_report_activity', toolCallId: 'activity',

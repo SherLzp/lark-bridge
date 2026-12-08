@@ -26,8 +26,8 @@ const MAX_TRACKED_CONVERSATIONS = 256;
 const MAX_TRACKED_TASK_FILES = 256;
 const NO_REPLAY = '没有自动重跑，也没有切换模型。';
 const PROGRESS_SERVER = 'lark-bridge-progress';
-const PROGRESS_TOOL = `mcp_${PROGRESS_SERVER}_report_progress`;
-const ACTIVITY_TOOL = `mcp_${PROGRESS_SERVER}_report_activity`;
+const PROGRESS_TOOL = 'report_progress';
+const ACTIVITY_TOOL = 'report_activity';
 const MAX_MILESTONES = 3;
 const MAX_ACTIVITY_NOTES = 24;
 const PROGRESS_INSTRUCTION = '飞书过程面板使用 report_activity，写给用户看。让用户能据此判断方向对不对：title 说当前在核对什么，detail 用一句话说证据、判断变化或下一步要证实的问题。用用户的语言。'
@@ -176,12 +176,32 @@ function requestFailure(error: unknown, stage: string): AgyFailure {
 
 type AgyPublication = { name: typeof PROGRESS_TOOL | typeof ACTIVITY_TOOL; text?: string; detail?: string };
 function publicTool(update: RpcObject): AgyPublication | undefined {
-  if (update.name === PROGRESS_TOOL) return { name: update.name, text: publicLine(rpcObject(update.rawInput).message, 400) };
-  if (update.name === ACTIVITY_TOOL) {
-    const input = rpcObject(update.rawInput);
-    const detail = publicLine(input.detail, 145);
-    return { name: update.name, text: input.detail === undefined || detail ? publicLine(input.title, 80) : undefined, detail };
+  let input = rpcObject(update.rawInput);
+  let name: unknown;
+  // 1.5.26 routes MCP through a shared native tool. Only the bridge's
+  // registered server may publish; display titles and tool output are not identities.
+  if (update.name === 'call_mcp_tool' && input.ServerName === PROGRESS_SERVER) {
+    name = input.ToolName;
+    input = rpcObject(input.Arguments);
+  } else if (update.name === `mcp_${PROGRESS_SERVER}_${PROGRESS_TOOL}`) {
+    name = PROGRESS_TOOL;
+  } else if (update.name === `mcp_${PROGRESS_SERVER}_${ACTIVITY_TOOL}`) {
+    name = ACTIVITY_TOOL;
   }
+  if (name === PROGRESS_TOOL) return { name, text: publicLine(input.message, 400) };
+  if (name === ACTIVITY_TOOL) {
+    const detail = publicLine(input.detail, 145);
+    return { name, text: input.detail === undefined || detail ? publicLine(input.title, 80) : undefined, detail };
+  }
+}
+
+function confirmsPublicTool(update: RpcObject, expected: AgyPublication['name']): boolean {
+  if (update.name !== undefined) return publicTool(update)?.name === expected;
+  // A sparse completion can omit the route; the caller already matched the
+  // open session and toolCallId. Reject any routing fields that contradict it.
+  const { ServerName, ToolName } = rpcObject(update.rawInput);
+  return (ServerName === undefined || ServerName === PROGRESS_SERVER)
+    && (ToolName === undefined || ToolName === expected);
 }
 
 export function isAgyModel(model: unknown): model is string {
@@ -436,7 +456,7 @@ export class AgyAdapter implements AgentAdapter {
         const { name, text, detail } = tool.publication;
         // Only successfully completed, explicit public-output tools can
         // supply prose. Never convert agent_thought_chunk into panel text.
-        if (failed || !text || (update.name !== undefined && update.name !== name)) return;
+        if (failed || !text || !confirmsPublicTool(update, name)) return;
         if (name === ACTIVITY_TOOL) {
           const key = JSON.stringify([text.replace(/\s+/gu, ' '), detail?.replace(/\s+/gu, ' ')]);
           if (activities.size < MAX_ACTIVITY_NOTES && !activities.has(key)) {
