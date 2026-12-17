@@ -568,9 +568,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     const gatewayHandlers = createClientMailGatewayHandlers({
       routesPath,
       mailNotifyConfigPath,
-      isBotInChat: (chatId) =>
-        channel.rawClient.im.v1.chatMembers.isInChat({
-          path: { chat_id: chatId },
+      listBotChatsPage: (pageToken) =>
+        channel.rawClient.im.v1.chat.list({
+          params: {
+            page_size: 100,
+            sort_type: 'ByCreateTimeAsc',
+            ...(pageToken ? { page_token: pageToken } : {}),
+          },
         }),
       fetchRecentMessages: (chatId, maxMessages) =>
         fetchChatContext(channel, chatId, { maxMessages, throwOnError: true }),

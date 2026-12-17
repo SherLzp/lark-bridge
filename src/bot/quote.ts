@@ -113,6 +113,7 @@ async function normalizeItemToQuoted(
   channel: LarkChannel,
   parent: ApiMessageItem,
   fetchSubMessages: (mid: string) => Promise<ApiMessageItem[]>,
+  opts?: { throwOnError?: boolean },
 ): Promise<QuotedContext | undefined> {
   if (!parent.message_id) return undefined;
   const senderOpenId = parent.sender?.id;
@@ -139,17 +140,31 @@ async function normalizeItemToQuoted(
       // We want the raw content here, not the trimmed @bot mention form.
       stripBotMentions: false,
     });
-    const createMs = parent.create_time
-      ? Number.parseInt(String(parent.create_time), 10)
-      : 0;
+    let createdAt = '';
+    if (parent.create_time !== undefined && parent.create_time !== null && String(parent.create_time).trim() !== '') {
+      const rawCreate = String(parent.create_time).trim();
+      const createMs = /^\d+$/.test(rawCreate) ? Number.parseInt(rawCreate, 10) : Number.NaN;
+      if (!Number.isFinite(createMs) || createMs <= 0) {
+        if (opts?.throwOnError) {
+          throw new Error(`invalid_create_time:${rawCreate}`);
+        }
+      } else {
+        const dt = new Date(createMs);
+        if (Number.isNaN(dt.getTime())) {
+          if (opts?.throwOnError) {
+            throw new Error(`invalid_create_time_date:${rawCreate}`);
+          }
+        } else {
+          createdAt = dt.toISOString();
+        }
+      }
+    }
     return {
       messageId: parent.message_id,
       senderId: senderOpenId ?? '',
       senderName: normalized.senderName,
       senderType: mapSenderType(parent.sender?.sender_type),
-      createdAt: Number.isFinite(createMs) && createMs > 0
-        ? new Date(createMs).toISOString()
-        : '',
+      createdAt,
       // For zero-text interactive cards the SDK gave us "[interactive card]"
       // — substitute the raw JSON so Claude can still see what was quoted.
       content: expandInteractiveCard(normalized.content, parent.body?.content),
@@ -160,6 +175,7 @@ async function normalizeItemToQuoted(
       messageId: parent.message_id,
       err: err instanceof Error ? err.message : String(err),
     });
+    if (opts?.throwOnError) throw err;
     return undefined;
   }
 }
@@ -248,15 +264,42 @@ export async function fetchChatContext(
         page_size: Math.min(50, limit * 2),
       },
     });
-    const code = (res as { code?: number })?.code;
-    if (typeof code === 'number' && code !== 0) {
+    if (!res || typeof res !== 'object') {
+      throw new Error('chat_context_malformed_response');
+    }
+    const code = (res as { code?: unknown }).code;
+    if (opts.throwOnError) {
+      if (typeof code !== 'number' || code !== 0) {
+        const err = Object.assign(new Error(`feishu_code_${String(code ?? 'missing')}`), {
+          code: typeof code === 'number' ? code : undefined,
+        });
+        throw err;
+      }
+    } else if (typeof code === 'number' && code !== 0) {
       const err = Object.assign(new Error(`feishu_code_${code}`), { code });
       throw err;
     }
     const data = (res as {
-      data?: { items?: ApiMessageItem[]; messages?: ApiMessageItem[] };
+      data?: { items?: unknown; messages?: unknown; has_more?: unknown };
     }).data;
-    items = data?.items ?? data?.messages ?? [];
+    if (opts.throwOnError) {
+      if (!data || typeof data !== 'object') {
+        throw new Error('chat_context_missing_data');
+      }
+      if (Array.isArray(data.items)) {
+        items = data.items as ApiMessageItem[];
+      } else if (data.items === undefined && data.has_more === false) {
+        items = [];
+      } else {
+        throw new Error('chat_context_missing_items');
+      }
+    } else {
+      items = Array.isArray(data?.items)
+        ? (data.items as ApiMessageItem[])
+        : Array.isArray(data?.messages)
+          ? (data.messages as ApiMessageItem[])
+          : [];
+    }
   } catch (err) {
     log.warn('chat-context', 'context-fetch-failed', {
       chatId,
@@ -267,7 +310,7 @@ export async function fetchChatContext(
   }
 
   const relevant = items
-    .filter((m) => m.message_id && !(m as { deleted?: boolean }).deleted)
+    .filter((m) => m && typeof m === 'object' && m.message_id && !(m as { deleted?: boolean }).deleted)
     .slice(0, limit)
     .reverse();
 
@@ -277,7 +320,9 @@ export async function fetchChatContext(
       const source = mid === item.message_id ? [item] : await fetchSubTreeItems(channel, mid);
       return source.map(preExpandInteractive);
     };
-    const quoted = await normalizeItemToQuoted(channel, item, fetchSubMessages);
+    const quoted = await normalizeItemToQuoted(channel, item, fetchSubMessages, {
+      throwOnError: opts.throwOnError,
+    });
     if (quoted && quoted.content.trim()) out.push(quoted);
   }
   return out;

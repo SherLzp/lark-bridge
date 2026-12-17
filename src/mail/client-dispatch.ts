@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { readFile, rm } from 'node:fs/promises';
+import { markdownPost } from '../card/markdown-post';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { checkToken, HttpError, isLocalRequest, readJsonBody, sendJson } from '../ui/http';
 import { log } from '../core/logger';
@@ -83,8 +84,16 @@ const NOTIFY_ALLOWED_FIELDS = new Set([
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:._-]{1,128}$/;
-const MAX_MARKDOWN_CHARS = 12_000;
+export const MAX_MARKDOWN_CHARS = 12_000;
+/**
+ * Feishu `im.v1.message.create` limits rich-text (`post`) request payloads to 30 KB (30,720 bytes).
+ * Measure the exact serialized HTTP request body (including `markdownPost()` normalization and
+ * JSON double-escaping of `content`) with conservative headroom below 30 KB.
+ */
+export const MAX_SERIALIZED_MESSAGE_CREATE_BYTES = 28_000;
 const MAX_PARTICIPANTS = 200;
+export const DEFAULT_MAX_CHAT_LIST_PAGES = 20;
+export const DEFAULT_GATEWAY_OPERATION_BUDGET_MS = 12_000;
 
 function reqText(value: unknown, field: string, maxLen: number): string {
   if (typeof value !== 'string') {
@@ -214,6 +223,10 @@ export function validateNotifyRequest(raw: unknown): ClientMailNotifyRequest {
     }
   }
   const markdown = reqText(obj.markdown, 'markdown', MAX_MARKDOWN_CHARS);
+  const serializedPostBytes = measureSerializedMessageCreateBytes(chatId, markdown);
+  if (serializedPostBytes > MAX_SERIALIZED_MESSAGE_CREATE_BYTES) {
+    throw new HttpError(400, 'markdown_too_long');
+  }
   if (obj.allowRevisionDrift !== undefined && typeof obj.allowRevisionDrift !== 'boolean') {
     throw new HttpError(400, 'invalid_allow_revision_drift');
   }
@@ -228,6 +241,17 @@ export function validateNotifyRequest(raw: unknown): ClientMailNotifyRequest {
   };
 }
 
+export function measureSerializedMessageCreateBytes(chatId: string, markdown: string): number {
+  const serializedContent = JSON.stringify(markdownPost(markdown));
+  const outerBody = JSON.stringify({
+    receive_id: chatId,
+    msg_type: 'post',
+    content: serializedContent,
+    uuid: '0'.repeat(40),
+  });
+  return Buffer.byteLength(outerBody, 'utf8');
+}
+
 export function deriveClientMailMessageUuid(idempotencyKey: string, chatId: string): string {
   return createHash('sha256')
     .update(JSON.stringify(['client-mail-notify', idempotencyKey, chatId]))
@@ -235,13 +259,17 @@ export function deriveClientMailMessageUuid(idempotencyKey: string, chatId: stri
     .slice(0, 40);
 }
 
-const PERMANENT_GROUP_UNAUTH_FEISHU_CODES = new Set<number>([
-  232025, // bot not in chat
-  232001, // chat does not exist
-  232028, // chat dissolved
+/** Target-chat-specific codes returned by message.list / message.create proving non-membership or dissolved chat. */
+const TARGET_CHAT_UNAUTH_FEISHU_CODES = new Set<number>([
   230002, // bot/user not in chat
-  230006, // bot capability disabled / not in chat
-  230027, // no permission to access chat
+  232028, // chat dissolved
+]);
+
+/** Permanent payload/content/policy rejection codes on message.create (non-retryable, distinct from transport 502). */
+const NOTIFY_PAYLOAD_REJECTED_FEISHU_CODES = new Set<number>([
+  230001, // invalid request parameter / malformed message content
+  230025, // message content exceeds Feishu size limit
+  230028, // message rejected by moderation/DLP policy
 ]);
 
 function extractFeishuErrorCode(err: unknown): number | undefined {
@@ -253,10 +281,34 @@ function extractFeishuErrorCode(err: unknown): number | undefined {
   return nested;
 }
 
+export interface BotChatListItem {
+  chat_id?: string;
+  chat_status?: string;
+  chat_mode?: string;
+  name?: string;
+}
+
+export interface BotChatListPageResponse {
+  code?: number;
+  msg?: string;
+  data?: {
+    items?: BotChatListItem[];
+    has_more?: boolean;
+    page_token?: string;
+  };
+}
+
+export interface GatewayCallContext {
+  isAborted?: () => boolean;
+}
+
 export interface ClientMailGatewayDeps {
   routesPath: string;
   mailNotifyConfigPath: string;
-  isBotInChat: (chatId: string) => Promise<{ code?: number; data?: { is_in_chat?: boolean } }>;
+  listBotChatsPage: (pageToken?: string) => Promise<BotChatListPageResponse>;
+  maxChatListPages?: number;
+  operationBudgetMs?: number;
+  nowMs?: () => number;
   fetchRecentMessages: (
     chatId: string,
     maxMessages: number,
@@ -280,13 +332,24 @@ export interface ClientMailGatewayDeps {
  * Production authorization & execution handlers for the split-privilege client-mail gateway.
  * Extracted so unit and integration tests exercise the EXACT production authorization logic:
  *  - fail-closed mail-notify.json tracked addresses + client-mail-routes.json + revision + conflict check
- *  - live bot membership via im.v1.chatMembers.isInChat (NEVER chat.get!)
+ *  - live bot membership via strict paginated im.v1.chat.list (sort_type=ByCreateTimeAsc, exact chat_status==='normal')
  *  - post-await route re-verification serialized under withClientMailRoutesLock to eliminate async TOCTOU
+ *  - bounded operation deadline + caller-disconnect check before external sends
  */
 export function createClientMailGatewayHandlers(deps: ClientMailGatewayDeps): {
-  onContext: (payload: ClientMailContextRequest) => Promise<ClientMailContextResponse>;
-  onNotify: (payload: ClientMailNotifyRequest) => Promise<ClientMailNotifyResponse>;
+  onContext: (payload: ClientMailContextRequest, ctx?: GatewayCallContext) => Promise<ClientMailContextResponse>;
+  onNotify: (payload: ClientMailNotifyRequest, ctx?: GatewayCallContext) => Promise<ClientMailNotifyResponse>;
 } {
+  const maxChatListPages = Math.max(1, Math.floor(deps.maxChatListPages ?? DEFAULT_MAX_CHAT_LIST_PAGES));
+  const operationBudgetMs = Math.max(100, Math.floor(deps.operationBudgetMs ?? DEFAULT_GATEWAY_OPERATION_BUDGET_MS));
+  const nowMs = deps.nowMs ?? (() => Date.now());
+
+  const assertWithinBudget = (deadlineMs: number, ctx?: GatewayCallContext) => {
+    if (ctx?.isAborted?.() || nowMs() >= deadlineMs) {
+      throw new HttpError(504, 'client_mail_gateway_timeout');
+    }
+  };
+
   const checkRouteAndParticipants = (input: {
     chatId: string;
     routesRevision: string;
@@ -318,65 +381,177 @@ export function createClientMailGatewayHandlers(deps: ClientMailGatewayDeps): {
     return { route: routeCheck.route, revision: loaded.revision };
   };
 
-  const verifyBotMembership = async (chatId: string): Promise<void> => {
-    try {
-      const res = await deps.isBotInChat(chatId);
-      const code = typeof res?.code === 'number' ? res.code : 0;
-      if (code !== 0) {
-        if (PERMANENT_GROUP_UNAUTH_FEISHU_CODES.has(code)) {
+  const verifyBotMembership = async (
+    chatId: string,
+    deadlineMs: number,
+    ctx?: GatewayCallContext,
+  ): Promise<void> => {
+    const startedAt = nowMs();
+    let pageToken: string | undefined;
+    const seenCursors = new Set<string>();
+    let pages = 0;
+
+    while (pages < maxChatListPages) {
+      assertWithinBudget(deadlineMs, ctx);
+      pages += 1;
+      let res: BotChatListPageResponse;
+      try {
+        res = await deps.listBotChatsPage(pageToken);
+      } catch (err) {
+        const upstreamCode = extractFeishuErrorCode(err);
+        log.warn('client-mail-gateway', 'group-verify-failed', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: 'upstream_error',
+          upstreamCode: upstreamCode ?? null,
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+          err: String(err),
+        });
+        throw new HttpError(502, 'client_mail_group_verify_failed');
+      }
+
+      if (!res || typeof res !== 'object' || typeof res.code !== 'number' || res.code !== 0) {
+        const upstreamCode = typeof res?.code === 'number' ? res.code : null;
+        log.warn('client-mail-gateway', 'group-verify-failed', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: 'nonzero_or_missing_code',
+          upstreamCode,
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+        });
+        throw new HttpError(502, 'client_mail_group_verify_failed');
+      }
+
+      const data = res.data;
+      if (!data || typeof data !== 'object' || typeof data.has_more !== 'boolean') {
+        log.warn('client-mail-gateway', 'group-verify-failed', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: 'malformed_page_metadata',
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+        });
+        throw new HttpError(502, 'client_mail_group_verify_failed');
+      }
+
+      let items: BotChatListItem[];
+      if (Array.isArray(data.items)) {
+        items = data.items;
+      } else if (data.items === undefined && data.has_more === false) {
+        items = [];
+      } else {
+        log.warn('client-mail-gateway', 'group-verify-failed', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: 'malformed_items',
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+        });
+        throw new HttpError(502, 'client_mail_group_verify_failed');
+      }
+
+      for (const item of items) {
+        if (!item || typeof item !== 'object' || item.chat_id !== chatId) {
+          continue;
+        }
+        const status = typeof item.chat_status === 'string' ? item.chat_status.trim() : '';
+        if (status === 'normal') {
+          log.info('client-mail-gateway', 'group-verified', {
+            chatId,
+            source: 'chat.list',
+            pages,
+            elapsedMs: Math.max(0, nowMs() - startedAt),
+          });
+          return;
+        }
+        if (status === 'dissolved' || status === 'dissolved_save') {
+          log.warn('client-mail-gateway', 'group-unauthorized', {
+            chatId,
+            source: 'chat.list',
+            pages,
+            reason: `chat_status_${status}`,
+            elapsedMs: Math.max(0, nowMs() - startedAt),
+          });
           throw new HttpError(403, 'client_mail_group_unauthorized');
         }
+        log.warn('client-mail-gateway', 'group-verify-failed', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: 'unknown_or_missing_chat_status',
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+        });
         throw new HttpError(502, 'client_mail_group_verify_failed');
       }
-      if (res?.data?.is_in_chat === false) {
+
+      if (data.has_more === false) {
+        log.warn('client-mail-gateway', 'group-unauthorized', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: 'absent_after_full_exhaustion',
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+        });
         throw new HttpError(403, 'client_mail_group_unauthorized');
       }
-      if (res?.data?.is_in_chat !== true) {
+
+      const nextToken = typeof data.page_token === 'string' ? data.page_token.trim() : '';
+      if (!nextToken || seenCursors.has(nextToken)) {
+        log.warn('client-mail-gateway', 'group-verify-failed', {
+          chatId,
+          source: 'chat.list',
+          pages,
+          reason: nextToken ? 'repeated_cursor' : 'missing_cursor',
+          elapsedMs: Math.max(0, nowMs() - startedAt),
+        });
         throw new HttpError(502, 'client_mail_group_verify_failed');
       }
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      const feishuCode = extractFeishuErrorCode(err);
-      if (feishuCode !== undefined && PERMANENT_GROUP_UNAUTH_FEISHU_CODES.has(feishuCode)) {
-        throw new HttpError(403, 'client_mail_group_unauthorized');
-      }
-      const httpStatus = Number((err as { response?: { status?: number } })?.response?.status ?? 0);
-      if (httpStatus === 404) {
-        throw new HttpError(403, 'client_mail_group_unauthorized');
-      }
-      log.warn('client-mail-gateway', 'group-verify-failed', {
-        chatId,
-        err: String(err),
-      });
-      throw new HttpError(502, 'client_mail_group_verify_failed');
+      seenCursors.add(nextToken);
+      pageToken = nextToken;
     }
+
+    log.warn('client-mail-gateway', 'group-verify-failed', {
+      chatId,
+      source: 'chat.list',
+      pages,
+      reason: 'page_cap_exceeded',
+      elapsedMs: Math.max(0, nowMs() - startedAt),
+    });
+    throw new HttpError(502, 'client_mail_group_verify_failed');
   };
 
   return {
-    onContext: async (payload) => {
+    onContext: async (payload, ctx) => {
+      const deadlineMs = nowMs() + operationBudgetMs;
       // 1. Fast pre-check before hitting Feishu API.
       checkRouteAndParticipants(payload);
-      // 2. Verify live bot membership via chatMembers.isInChat.
-      await verifyBotMembership(payload.chatId);
+      // 2. Verify live bot membership via strict paginated im.v1.chat.list.
+      await verifyBotMembership(payload.chatId, deadlineMs, ctx);
+      assertWithinBudget(deadlineMs, ctx);
       // 3. Re-verify under routes lock AFTER await so mid-flight revocation blocks fetch.
       await withClientMailRoutesLock(deps.routesPath, async () => {
         checkRouteAndParticipants(payload);
       });
-      // 4. Fetch bounded read-only group messages (fail explicitly on error, never silent []).
+      assertWithinBudget(deadlineMs, ctx);
+      // 4. Fetch bounded read-only group messages (fail explicitly on error/malformation, never silent []).
       let quoted;
       try {
         quoted = await deps.fetchRecentMessages(payload.chatId, payload.maxMessages);
       } catch (err) {
         const feishuCode = extractFeishuErrorCode(err);
-        if (feishuCode !== undefined && PERMANENT_GROUP_UNAUTH_FEISHU_CODES.has(feishuCode)) {
+        if (feishuCode !== undefined && TARGET_CHAT_UNAUTH_FEISHU_CODES.has(feishuCode)) {
           throw new HttpError(403, 'client_mail_group_unauthorized');
         }
         log.warn('client-mail-gateway', 'context-fetch-failed', {
           chatId: payload.chatId,
+          upstreamCode: feishuCode ?? null,
           err: String(err),
         });
         throw new HttpError(502, 'client_mail_context_fetch_failed');
       }
+      assertWithinBudget(deadlineMs, ctx);
       // 5. Final check under lock right before returning sensitive group messages.
       const { route, revision } = await withClientMailRoutesLock(deps.routesPath, async () =>
         checkRouteAndParticipants(payload),
@@ -400,14 +575,16 @@ export function createClientMailGatewayHandlers(deps: ClientMailGatewayDeps): {
         messages,
       };
     },
-    onNotify: async (payload) => {
+    onNotify: async (payload, ctx) => {
+      const deadlineMs = nowMs() + operationBudgetMs;
       // 1. Fast pre-check before hitting Feishu API.
       checkRouteAndParticipants(payload);
-      // 2. Verify live bot membership via chatMembers.isInChat.
-      await verifyBotMembership(payload.chatId);
+      // 2. Verify live bot membership via strict paginated im.v1.chat.list.
+      await verifyBotMembership(payload.chatId, deadlineMs, ctx);
       const uuid = deriveClientMailMessageUuid(payload.idempotencyKey, payload.chatId);
       // 3. Re-verify AND execute send strictly serialized against concurrent /mail or /remove revocations.
       return withClientMailRoutesLock(deps.routesPath, async () => {
+        assertWithinBudget(deadlineMs, ctx);
         const { revision } = checkRouteAndParticipants(payload);
         let messageId = '';
         try {
@@ -418,8 +595,11 @@ export function createClientMailGatewayHandlers(deps: ClientMailGatewayDeps): {
           });
           const code = typeof res?.code === 'number' ? res.code : 0;
           if (code !== 0) {
-            if (PERMANENT_GROUP_UNAUTH_FEISHU_CODES.has(code)) {
+            if (TARGET_CHAT_UNAUTH_FEISHU_CODES.has(code)) {
               throw new HttpError(403, 'client_mail_group_unauthorized');
+            }
+            if (NOTIFY_PAYLOAD_REJECTED_FEISHU_CODES.has(code)) {
+              throw new HttpError(422, 'client_mail_notify_payload_rejected');
             }
             throw new Error(`feishu_code_${code}`);
           }
@@ -427,11 +607,19 @@ export function createClientMailGatewayHandlers(deps: ClientMailGatewayDeps): {
         } catch (err) {
           if (err instanceof HttpError) throw err;
           const feishuCode = extractFeishuErrorCode(err);
-          if (feishuCode !== undefined && PERMANENT_GROUP_UNAUTH_FEISHU_CODES.has(feishuCode)) {
+          if (feishuCode !== undefined && TARGET_CHAT_UNAUTH_FEISHU_CODES.has(feishuCode)) {
             throw new HttpError(403, 'client_mail_group_unauthorized');
+          }
+          if (feishuCode !== undefined && NOTIFY_PAYLOAD_REJECTED_FEISHU_CODES.has(feishuCode)) {
+            log.warn('client-mail-gateway', 'notify-payload-rejected', {
+              chatId: payload.chatId,
+              upstreamCode: feishuCode,
+            });
+            throw new HttpError(422, 'client_mail_notify_payload_rejected');
           }
           log.warn('client-mail-gateway', 'notify-send-failed', {
             chatId: payload.chatId,
+            upstreamCode: feishuCode ?? null,
             err: String(err),
           });
           throw new HttpError(502, 'client_mail_notify_send_failed');
@@ -464,13 +652,22 @@ export function createClientMailGatewayHandlers(deps: ClientMailGatewayDeps): {
  */
 export async function startClientMailDispatchServer(options: {
   endpointFile: string;
-  onContext: (payload: ClientMailContextRequest) => Promise<ClientMailContextResponse>;
-  onNotify: (payload: ClientMailNotifyRequest) => Promise<ClientMailNotifyResponse>;
+  onContext: (payload: ClientMailContextRequest, ctx?: GatewayCallContext) => Promise<ClientMailContextResponse>;
+  onNotify: (payload: ClientMailNotifyRequest, ctx?: GatewayCallContext) => Promise<ClientMailNotifyResponse>;
 }): Promise<ClientMailDispatchServerHandle> {
   const token = randomBytes(32).toString('hex');
   let expectedHost = '';
 
   const server = createServer(async (req, res) => {
+    let clientDisconnected = false;
+    res.once('close', () => {
+      if (!res.writableFinished) {
+        clientDisconnected = true;
+      }
+    });
+    const callCtx: GatewayCallContext = {
+      isAborted: () => clientDisconnected || res.destroyed || res.writableEnded,
+    };
     try {
       const host = req.headers.host;
       const hasOriginHeader = Object.prototype.hasOwnProperty.call(req.headers, 'origin');
@@ -493,15 +690,19 @@ export async function startClientMailDispatchServer(options: {
       if (url.pathname === '/context') {
         const rawBody = await readJsonBody(req);
         const payload = validateContextRequest(rawBody);
-        const result = await options.onContext(payload);
-        sendJson(res, 200, { ok: true, ...result });
+        const result = await options.onContext(payload, callCtx);
+        if (!res.destroyed && !res.writableEnded) {
+          sendJson(res, 200, { ok: true, ...result });
+        }
         return;
       }
       if (url.pathname === '/notify') {
         const rawBody = await readJsonBody(req);
         const payload = validateNotifyRequest(rawBody);
-        const result = await options.onNotify(payload);
-        sendJson(res, 200, { ok: true, ...result });
+        const result = await options.onNotify(payload, callCtx);
+        if (!res.destroyed && !res.writableEnded) {
+          sendJson(res, 200, { ok: true, ...result });
+        }
         return;
       }
       throw new HttpError(404, 'unknown_dispatch_operation');
@@ -512,7 +713,9 @@ export async function startClientMailDispatchServer(options: {
           ? error.message
           : 'client_mail_gateway_failed';
       log.warn('client-mail-gateway', 'request-failed', { status, code });
-      sendJson(res, status, { ok: false, error: code });
+      if (!res.destroyed && !res.writableEnded) {
+        sendJson(res, status, { ok: false, error: code });
+      }
     }
   });
 
@@ -524,11 +727,16 @@ export async function startClientMailDispatchServer(options: {
   expectedHost = `127.0.0.1:${port}`;
   const endpoint = `http://${expectedHost}`;
   try {
-    await writeFileAtomic(options.endpointFile, JSON.stringify({ endpoint, token }), { mode: 0o600 });
+    await writeFileAtomic(
+      options.endpointFile,
+      JSON.stringify({ endpoint, token, pid: process.pid }),
+      { mode: 0o600 },
+    );
   } catch (error) {
     server.close();
     throw error;
   }
+  log.info('client-mail-gateway', 'ready', { endpoint, pid: process.pid });
 
   return {
     endpoint,

@@ -3,12 +3,16 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { LarkChannel } from '@larksuite/channel';
+import { fetchChatContext } from '../../../src/bot/quote';
 import {
   createClientMailGatewayHandlers,
   deriveClientMailMessageUuid,
+  measureSerializedMessageCreateBytes,
   startClientMailDispatchServer,
   validateContextRequest,
   validateNotifyRequest,
+  type BotChatListPageResponse,
   type ClientMailContextRequest,
   type ClientMailNotifyRequest,
 } from '../../../src/mail/client-dispatch';
@@ -83,6 +87,7 @@ describe('client-mail-gateway', () => {
     const saved = JSON.parse(await readFile(endpointFile, 'utf8'));
     expect(saved.endpoint).toBe(server.endpoint);
     expect(saved.token).toBe(server.token);
+    expect(saved.pid).toBe(process.pid);
 
     const post = (path: string, body: object, headers: Record<string, string> = {}) =>
       fetch(`${server.endpoint}${path}`, {
@@ -210,7 +215,7 @@ describe('client-mail-gateway', () => {
     expect(stillThere.token).toBe('other');
   });
 
-  it('runs real production gateway authorization: isInChat, async revocation race, conflict, rate-limit 502, and surrogate-safe context', async () => {
+  it('runs real production gateway authorization: paginated chat.list, status/cursor/cap rules, error classification, UTF-8 size, budget, and revocation race', async () => {
     const dir = await makeTempDir();
     await chmod(dir, 0o700);
     const routesPath = join(dir, 'client-mail-routes.json');
@@ -232,8 +237,34 @@ describe('client-mail-gateway', () => {
     });
     const rev1 = loadClientMailRoutesWithRevision(routesPath, new Set(['tax@example.co.jp'])).revision;
 
-    let botInChatMode: 'in' | 'out' | 'rate_limit' | 'revoke_midflight' = 'in';
-    const sendSpy = vi.fn(async () => ({ code: 0, data: { message_id: 'om_real_1' } }));
+    type ListMode =
+      | 'page2_normal'
+      | 'absent_exhausted'
+      | 'dissolved'
+      | 'dissolved_save'
+      | 'missing_status'
+      | 'missing_cursor'
+      | 'repeated_cursor'
+      | 'cap_exceeded'
+      | 'rate_limit'
+      | 'scope_error'
+      | 'http_404_list'
+      | 'code_232001_list'
+      | 'revoke_midflight';
+    let listMode: ListMode = 'page2_normal';
+    let sendMode: 'ok' | 'payload_rejected' | 'not_in_chat' = 'ok';
+    let fakeClock = 1_000_000;
+    let advanceClockOnListMs = 0;
+
+    const sendSpy = vi.fn(async () => {
+      if (sendMode === 'payload_rejected') {
+        return { code: 230025, data: {} };
+      }
+      if (sendMode === 'not_in_chat') {
+        return { code: 230002, data: {} };
+      }
+      return { code: 0, data: { message_id: 'om_real_1' } };
+    });
     const fetchSpy = vi.fn(async () => [
       {
         senderType: 'user' as const,
@@ -246,18 +277,99 @@ describe('client-mail-gateway', () => {
     const handlers = createClientMailGatewayHandlers({
       routesPath,
       mailNotifyConfigPath: notifyPath,
-      isBotInChat: async (chatId) => {
-        if (botInChatMode === 'out') {
-          return { code: 0, data: { is_in_chat: false } };
+      maxChatListPages: 3,
+      operationBudgetMs: 5_000,
+      nowMs: () => fakeClock,
+      listBotChatsPage: async (pageToken?: string): Promise<BotChatListPageResponse> => {
+        if (advanceClockOnListMs > 0) {
+          fakeClock += advanceClockOnListMs;
         }
-        if (botInChatMode === 'rate_limit') {
+        if (listMode === 'page2_normal') {
+          if (!pageToken) {
+            return {
+              code: 0,
+              data: {
+                items: [{ chat_id: 'oc_9999999999999999', chat_status: 'normal' }],
+                has_more: true,
+                page_token: 'cursor_page_2',
+              },
+            };
+          }
+          expect(pageToken).toBe('cursor_page_2');
+          return {
+            code: 0,
+            data: {
+              items: [{ chat_id: 'oc_1111111111111111', chat_status: 'normal' }],
+              has_more: false,
+            },
+          };
+        }
+        if (listMode === 'absent_exhausted') {
+          return {
+            code: 0,
+            data: {
+              items: [{ chat_id: 'oc_9999999999999999', chat_status: 'normal' }],
+              has_more: false,
+            },
+          };
+        }
+        if (listMode === 'dissolved' || listMode === 'dissolved_save') {
+          return {
+            code: 0,
+            data: {
+              items: [{ chat_id: 'oc_1111111111111111', chat_status: listMode }],
+              has_more: false,
+            },
+          };
+        }
+        if (listMode === 'missing_status') {
+          return {
+            code: 0,
+            data: {
+              items: [{ chat_id: 'oc_1111111111111111' }],
+              has_more: false,
+            },
+          };
+        }
+        if (listMode === 'missing_cursor') {
+          return { code: 0, data: { items: [], has_more: true } };
+        }
+        if (listMode === 'repeated_cursor') {
+          return { code: 0, data: { items: [], has_more: true, page_token: 'same_cursor' } };
+        }
+        if (listMode === 'cap_exceeded') {
+          const next = pageToken === 'c1' ? 'c2' : pageToken === 'c2' ? 'c3' : 'c1';
+          return { code: 0, data: { items: [], has_more: true, page_token: next } };
+        }
+        if (listMode === 'rate_limit') {
           return { code: 99991400, data: {} };
         }
-        if (botInChatMode === 'revoke_midflight') {
-          await setClientMailRouteEnabled(routesPath, chatId, false, new Set(['tax@example.co.jp']));
-          return { code: 0, data: { is_in_chat: true } };
+        if (listMode === 'scope_error') {
+          const err = Object.assign(new Error('Access denied'), {
+            response: { status: 400, data: { code: 99991672 } },
+          });
+          throw err;
         }
-        return { code: 0, data: { is_in_chat: true } };
+        if (listMode === 'http_404_list') {
+          const err = Object.assign(new Error('Not Found'), {
+            response: { status: 404, data: {} },
+          });
+          throw err;
+        }
+        if (listMode === 'code_232001_list') {
+          return { code: 232001, data: {} };
+        }
+        if (listMode === 'revoke_midflight') {
+          await setClientMailRouteEnabled(routesPath, 'oc_1111111111111111', false, new Set(['tax@example.co.jp']));
+          return {
+            code: 0,
+            data: {
+              items: [{ chat_id: 'oc_1111111111111111', chat_status: 'normal' }],
+              has_more: false,
+            },
+          };
+        }
+        return { code: 0, data: { items: [], has_more: false } };
       },
       fetchRecentMessages: fetchSpy,
       sendMarkdownPost: sendSpy,
@@ -272,14 +384,16 @@ describe('client-mail-gateway', () => {
         body: JSON.stringify(body),
       });
 
-    // 1. Authorized /context returns surrogate-safe clipped senderName and content (N14)
-    const okCtx = await call('/context', {
+    const ctxPayload = {
       chatId: 'oc_1111111111111111',
       routesRevision: rev1,
       matchedEmails: ['a@client.jp'],
       allParticipants: ['a@client.jp'],
       maxMessages: 10,
-    });
+    };
+
+    // 1. Authorized /context succeeds on page 2 and returns surrogate-safe clipped senderName & content
+    const okCtx = await call('/context', ctxPayload);
     expect(okCtx.status).toBe(200);
     const okCtxJson = (await okCtx.json()) as {
       messages: Array<{ senderName: string; content: string }>;
@@ -300,21 +414,48 @@ describe('client-mail-gateway', () => {
     expect(conflictRes.status).toBe(409);
     expect(sendSpy).not.toHaveBeenCalled();
 
-    // 3. Bot removed from group (is_in_chat: false) returns 403 permanent unauthorized (N2)
-    botInChatMode = 'out';
-    const outRes = await call('/context', {
+    // 3. UTF-8 serialized byte limit rejects 11,000 CJK chars (33KB > 28KB) with 400 markdown_too_long!
+    const hugeCjk = '漢'.repeat(11_000);
+    expect(measureSerializedMessageCreateBytes('oc_1111111111111111', hugeCjk)).toBeGreaterThan(28_000);
+    const hugeRes = await call('/notify', {
+      idempotencyKey: 'k-huge-cjk',
       chatId: 'oc_1111111111111111',
       routesRevision: rev1,
       matchedEmails: ['a@client.jp'],
       allParticipants: ['a@client.jp'],
-      maxMessages: 10,
+      markdown: hugeCjk,
+      allowRevisionDrift: false,
     });
-    expect(outRes.status).toBe(403);
+    expect(hugeRes.status).toBe(400);
+    expect(sendSpy).not.toHaveBeenCalled();
 
-    // 4. Feishu rate-limit (99991400) returns 502 retryable, NOT permanent 403 (N2)
-    botInChatMode = 'rate_limit';
-    const rlRes = await call('/notify', {
-      idempotencyKey: 'k-rl',
+    // 4. Exhausted absence, dissolved, and dissolved_save ALL return 403 permanent unauthorized
+    for (const mode of ['absent_exhausted', 'dissolved', 'dissolved_save'] as const) {
+      listMode = mode;
+      expect((await call('/context', ctxPayload)).status).toBe(403);
+    }
+
+    // 5. Missing status, malformed/repeated cursor, cap exceeded, rate limit, scope error, HTTP 404, 232001 ALL return 502!
+    for (const mode of [
+      'missing_status',
+      'missing_cursor',
+      'repeated_cursor',
+      'cap_exceeded',
+      'rate_limit',
+      'scope_error',
+      'http_404_list',
+      'code_232001_list',
+    ] as const) {
+      listMode = mode;
+      const res = await call('/context', ctxPayload);
+      expect(res.status, `mode=${mode} must return retryable 502`).toBe(502);
+    }
+
+    // 6. /notify payload rejection (230025) returns 422 distinct from 502; 230002 returns 403
+    listMode = 'page2_normal';
+    sendMode = 'payload_rejected';
+    const rejRes = await call('/notify', {
+      idempotencyKey: 'k-rej',
       chatId: 'oc_1111111111111111',
       routesRevision: rev1,
       matchedEmails: ['a@client.jp'],
@@ -322,11 +463,39 @@ describe('client-mail-gateway', () => {
       markdown: 'hi',
       allowRevisionDrift: false,
     });
-    expect(rlRes.status).toBe(502);
-    expect(sendSpy).not.toHaveBeenCalled();
+    expect(rejRes.status).toBe(422);
 
-    // 5. Async revocation during await isInChat blocks send with 403/409 and ZERO sendCalls (N3)
-    botInChatMode = 'revoke_midflight';
+    sendMode = 'not_in_chat';
+    const unauthSendRes = await call('/notify', {
+      idempotencyKey: 'k-unauth-send',
+      chatId: 'oc_1111111111111111',
+      routesRevision: rev1,
+      matchedEmails: ['a@client.jp'],
+      allParticipants: ['a@client.jp'],
+      markdown: 'hi',
+      allowRevisionDrift: false,
+    });
+    expect(unauthSendRes.status).toBe(403);
+
+    // 7. Operation budget timeout BEFORE sendMarkdownPost aborts with 504 and does NOT call sendSpy!
+    sendSpy.mockClear();
+    sendMode = 'ok';
+    advanceClockOnListMs = 6_000;
+    const timeoutRes = await call('/notify', {
+      idempotencyKey: 'k-budget',
+      chatId: 'oc_1111111111111111',
+      routesRevision: rev1,
+      matchedEmails: ['a@client.jp'],
+      allParticipants: ['a@client.jp'],
+      markdown: 'hi',
+      allowRevisionDrift: false,
+    });
+    expect(timeoutRes.status).toBe(504);
+    expect(sendSpy).not.toHaveBeenCalled();
+    advanceClockOnListMs = 0;
+
+    // 8. Async revocation during await listBotChatsPage blocks send with 403 and ZERO sendCalls
+    listMode = 'revoke_midflight';
     const raceRes = await call('/notify', {
       idempotencyKey: 'k-race',
       chatId: 'oc_1111111111111111',
@@ -338,6 +507,92 @@ describe('client-mail-gateway', () => {
     });
     expect(raceRes.status).toBe(403);
     expect(sendSpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces strict fetchChatContext(..., { throwOnError: true }) against malformed responses and bad timestamps', async () => {
+    const makeChannel = (listResult: unknown) =>
+      ({
+        botIdentity: { openId: 'ou_bot', name: 'Bot' },
+        rawClient: {
+          im: {
+            v1: {
+              message: {
+                list: vi.fn(async () => listResult),
+              },
+            },
+          },
+        },
+      }) as unknown as LarkChannel;
+
+    // Valid empty group
+    const emptyRes = await fetchChatContext(
+      makeChannel({ code: 0, data: { items: [], has_more: false } }),
+      'oc_1111111111111111',
+      { maxMessages: 5, throwOnError: true },
+    );
+    expect(emptyRes).toEqual([]);
+
+    // Valid text message
+    const validRes = await fetchChatContext(
+      makeChannel({
+        code: 0,
+        data: {
+          has_more: false,
+          items: [
+            {
+              message_id: 'om_1',
+              msg_type: 'text',
+              create_time: '1765958400000',
+              sender: { id: 'ou_u1', sender_type: 'user' },
+              body: { content: JSON.stringify({ text: 'PayPay銀行で進めます' }) },
+            },
+          ],
+        },
+      }),
+      'oc_1111111111111111',
+      { maxMessages: 5, throwOnError: true },
+    );
+    expect(validRes).toHaveLength(1);
+    expect(validRes[0]?.content).toContain('PayPay銀行');
+
+    // Malformed `{ code: 0 }` without data MUST throw in throwOnError mode
+    await expect(
+      fetchChatContext(makeChannel({ code: 0 }), 'oc_1111111111111111', {
+        maxMessages: 5,
+        throwOnError: true,
+      }),
+    ).rejects.toThrow();
+
+    // Nonzero API code MUST throw
+    await expect(
+      fetchChatContext(makeChannel({ code: 99991400, data: {} }), 'oc_1111111111111111', {
+        maxMessages: 5,
+        throwOnError: true,
+      }),
+    ).rejects.toThrow();
+
+    // Malformed create_time MUST throw instead of silently dropping message
+    await expect(
+      fetchChatContext(
+        makeChannel({
+          code: 0,
+          data: {
+            has_more: false,
+            items: [
+              {
+                message_id: 'om_bad_ts',
+                msg_type: 'text',
+                create_time: 'not-a-timestamp',
+                sender: { id: 'ou_u1', sender_type: 'user' },
+                body: { content: JSON.stringify({ text: 'hello' }) },
+              },
+            ],
+          },
+        }),
+        'oc_1111111111111111',
+        { maxMessages: 5, throwOnError: true },
+      ),
+    ).rejects.toThrow();
   });
 });
 
