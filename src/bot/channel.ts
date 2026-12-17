@@ -60,6 +60,17 @@ import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
 import { TaskBridge } from '../task/bridge';
 import { MailNotifyBridge } from '../mail/notify';
+import {
+  clientMailDispatchEndpointPathForProfileDir,
+  clientMailRoutesPathForProfileDir,
+  mailNotifyConfigPathForProfileDir,
+} from '../mail/client-routes';
+import {
+  createClientMailGatewayHandlers,
+  startClientMailDispatchServer,
+  type ClientMailDispatchServerHandle,
+} from '../mail/client-dispatch';
+import { markdownPost } from '../card/markdown-post';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
@@ -70,7 +81,7 @@ import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
-import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
+import { fetchChatContext, fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
@@ -302,6 +313,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   };
 
   let mailNotify: MailNotifyBridge | undefined;
+  let clientMailDispatch: ClientMailDispatchServerHandle | undefined;
   const channel = createLarkChannel(opts);
   const media = new MediaCache(channel, mediaDir);
   const scheduler = controls.profileConfig.scheduler && deps.appPaths?.mediaDir
@@ -519,10 +531,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   taskBridge?.attach();
   controls.task = taskBridge;
 
-  mailNotify = deps.appPaths?.mediaDir
+  const profileRootDir = deps.appPaths?.mediaDir ? dirname(deps.appPaths.mediaDir) : undefined;
+  mailNotify = profileRootDir
     ? new MailNotifyBridge({
         channel,
-        configPath: join(dirname(deps.appPaths.mediaDir), 'mail-notify.json'),
+        configPath: mailNotifyConfigPathForProfileDir(profileRootDir),
       })
     : undefined;
   mailNotify?.attach();
@@ -547,6 +560,46 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     });
   }
   await taskBridge?.start();
+
+  if (profileRootDir) {
+    const routesPath = clientMailRoutesPathForProfileDir(profileRootDir);
+    const mailNotifyConfigPath = mailNotifyConfigPathForProfileDir(profileRootDir);
+    const dispatchEndpointFile = clientMailDispatchEndpointPathForProfileDir(profileRootDir);
+    const gatewayHandlers = createClientMailGatewayHandlers({
+      routesPath,
+      mailNotifyConfigPath,
+      isBotInChat: (chatId) =>
+        channel.rawClient.im.v1.chatMembers.isInChat({
+          path: { chat_id: chatId },
+        }),
+      fetchRecentMessages: (chatId, maxMessages) =>
+        fetchChatContext(channel, chatId, { maxMessages, throwOnError: true }),
+      sendMarkdownPost: ({ chatId, markdown, uuid }) =>
+        channel.rawClient.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: chatId,
+            msg_type: 'post',
+            content: JSON.stringify(markdownPost(markdown)),
+            uuid,
+          },
+        }),
+    });
+
+    try {
+      clientMailDispatch = await startClientMailDispatchServer({
+        endpointFile: dispatchEndpointFile,
+        onContext: gatewayHandlers.onContext,
+        onNotify: gatewayHandlers.onNotify,
+      });
+    } catch (err) {
+      log.warn('client-mail-gateway', 'startup-failed', {
+        profile: controls.profile,
+        err: String(err),
+      });
+    }
+  }
+
   mailNotify?.triggerStartupCatchUp();
   try { await scheduler?.start(); }
   catch { log.warn('scheduler', 'startup-failed', { profile: controls.profile }); }
@@ -574,6 +627,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         scheduler?.close(),
         taskBridge?.dispose(),
         mailNotify?.dispose(),
+        clientMailDispatch?.close(),
       ]);
       controls.task = undefined;
       for (const [idx, result] of teardownResults.entries()) {

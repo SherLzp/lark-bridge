@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { chmod, mkdir, open, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -28,10 +29,15 @@ export async function writeFileAtomic(
   await mkdir(dirname(path), { recursive: true });
   const tmp = join(
     dirname(path),
-    `.${basename(path)}.tmp-${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}`,
+    `.${basename(path)}.tmp-${process.pid}-${Date.now()}-${randomBytes(8).toString('hex')}`,
   );
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (process.platform !== 'win32' ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
   try {
-    const handle = await open(tmp, 'w', opts.mode ?? 0o600);
+    const handle = await open(tmp, openFlags, opts.mode ?? 0o600);
     try {
       await handle.writeFile(data);
       try {

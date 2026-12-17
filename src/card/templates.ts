@@ -196,6 +196,7 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/stop` — 结束当前正在跑的任务（也可点卡片底部 ⏹ 终止 按钮）',
         '- `/stop comment:<scopeHash>` — 管理员停止云文档评论任务',
         '- `/task [status]` `/task stop <GUID>` — 管理员查看或中断飞书任务运行',
+        '- `/mail [status|list|bind|add|unbind|on|off|mode|remove]` — 管理员在客户专属群配置邮件自动拟稿与群内汇报',
         '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',
         '- `/timeout comment:<scopeHash> N` — 管理员设置云文档评论任务探活',
         '- `/model`：查看可用模型。带 AGY 标记的模型用原生 AGY；选 GPT 或发 `/model default` 切回 Codex',

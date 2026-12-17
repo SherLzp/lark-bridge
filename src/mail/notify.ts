@@ -737,6 +737,7 @@ export class MailNotifyBridge {
       }
       const timeoutMs = this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
       let succeeded = false;
+      let deferredToDurableQueue = false;
       try {
         const res = await this.runSerialized(async () => {
           if (this.disposed) {
@@ -757,10 +758,20 @@ export class MailNotifyBridge {
         });
 
         const ok = res.code === 0 && !res.timedOut && !res.cancelled;
+        // Exit 75 (EX_TEMPFAIL) and 76 (blocked_config) signal the handler durably persisted a backed-off retry job.
+        const deferred = (res.code === 75 || res.code === 76) && !res.timedOut && !res.cancelled;
         if (ok) {
           succeeded = true;
           const outcome = extractSafeOutcome(res.stdout);
           log.info('mail-notify', 'completed', {
+            kind: job.kind,
+            corrId: job.corrId,
+            ...(outcome ? { outcome } : {}),
+          });
+        } else if (deferred) {
+          deferredToDurableQueue = true;
+          const outcome = extractSafeOutcome(res.stdout);
+          log.info('mail-notify', 'deferred', {
             kind: job.kind,
             corrId: job.corrId,
             ...(outcome ? { outcome } : {}),
@@ -794,7 +805,7 @@ export class MailNotifyBridge {
       if (job.kind === 'event') {
         if (succeeded) {
           this.rememberCompleted(job.claimKeys);
-        } else if (this.disposed) {
+        } else if (this.disposed || deferredToDurableQueue) {
           this.releaseClaims(job.claimKeys);
         } else {
           this.scheduleRetry(job);

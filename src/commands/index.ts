@@ -101,6 +101,24 @@ import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
 import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
 import type { TaskBridge } from '../task/bridge';
+import {
+  ClientMailRouteError,
+  addClientMailEmails,
+  bindClientMailRoute,
+  clientMailRoutesPathForProfileDir,
+  findRouteByChatId,
+  formatAllClientMailRoutes,
+  formatClientMailRouteSummary,
+  loadClientMailRoutes,
+  loadTrackedMailAddressesFromConfig,
+  mailNotifyConfigPathForProfileDir,
+  pauseClientMailRouteForRevocation,
+  removeClientMailRoute,
+  setClientMailRouteEnabled,
+  setClientMailRouteMode,
+  unbindClientMailEmails,
+  type ClientMailMode,
+} from '../mail/client-routes';
 
 export interface Controls {
   profile: string;
@@ -208,6 +226,7 @@ const handlers: Record<string, Handler> = {
   '/remove': handleRemove,
   '/meeting': handleMeeting,
   '/task': handleTask,
+  '/mail': handleMail,
 };
 
 /**
@@ -236,10 +255,198 @@ const ADMIN_COMMANDS = new Set([
   // meeting content to the agent — owner/admin only.
   '/meeting',
   '/task',
+  '/mail',
 ]);
 
 function isAdminCommand(cmd: string): boolean {
   return ADMIN_COMMANDS.has(cmd.startsWith('/') ? cmd : `/${cmd}`);
+}
+
+async function handleMail(args: string, ctx: CommandContext): Promise<void> {
+  const paths = commandProfilePaths(ctx);
+  const routesPath = clientMailRoutesPathForProfileDir(paths.profileDir);
+  const trackedResult = loadTrackedMailAddressesFromConfig(
+    mailNotifyConfigPathForProfileDir(paths.profileDir),
+  );
+  const tokens = args.trim().split(/\s+/).filter(Boolean);
+  const sub = (tokens[0] ?? 'status').toLowerCase();
+  const rest = tokens.slice(1);
+  const isGroup = ctx.msg.chatType !== 'p2p';
+  const groupName =
+    ctx.controls.knownChats?.find((c) => c.id === ctx.msg.chatId)?.name?.trim() ||
+    ctx.msg.chatId;
+
+  const usage = [
+    '用法（在对应客户群中执行）：',
+    '- `/mail` 或 `/mail status`：查看本群绑定状态',
+    '- `/mail bind <邮箱1> [邮箱2 ...]`：绑定客户邮箱并开启群内自动拟稿汇报',
+    '- `/mail add <邮箱1> [邮箱2 ...]`：为本群追加客户邮箱',
+    '- `/mail unbind <邮箱1> [邮箱2 ...]`：解绑指定邮箱',
+    '- `/mail on` / `/mail off`：开启或暂停本群邮件对接（暂停后回归通用邮件处理群）',
+    '- `/mail mode auto_draft|notify_only`：切换自动拟稿或仅群内提醒',
+    '- `/mail remove`：移除本群邮件绑定',
+    '- `/mail list`：在管理员私聊中查看全部已绑定的客户群',
+  ].join('\n');
+
+  try {
+    if (sub === 'help') {
+      await reply(ctx, usage);
+      return;
+    }
+    if (!trackedResult.ok) {
+      await reply(
+        ctx,
+        `❌ 无法读取本方监控邮箱配置（${trackedResult.error}），为防误绑己方邮箱已拒绝此次操作，请先修复 mail-notify.json。`,
+      );
+      return;
+    }
+    const disallowed = trackedResult.addresses;
+    if (sub === 'list') {
+      const data = loadClientMailRoutes(routesPath, disallowed);
+      if (isGroup) {
+        const existing = findRouteByChatId(data, ctx.msg.chatId);
+        const ownInfo = existing
+          ? formatClientMailRouteSummary(existing)
+          : '本群尚未绑定客户邮箱（当前来信走通用邮件处理群）。';
+        await reply(
+          ctx,
+          `${ownInfo}\n\n为保护客户隐私，全部客户群绑定列表仅可在管理员私聊中执行 \`/mail list\` 查看。`,
+        );
+        return;
+      }
+      await reply(ctx, formatAllClientMailRoutes(data));
+      return;
+    }
+    if (sub === 'status') {
+      const data = loadClientMailRoutes(routesPath, disallowed);
+      if (!isGroup) {
+        await reply(ctx, formatAllClientMailRoutes(data));
+        return;
+      }
+      const existing = findRouteByChatId(data, ctx.msg.chatId);
+      if (!existing) {
+        await reply(
+          ctx,
+          `本群尚未绑定客户邮箱（当前来信走通用邮件处理群）。\n\n发送 \`/mail bind <客户邮箱>\` 即可开启本群自动拟稿与汇报。`,
+        );
+        return;
+      }
+      await reply(ctx, formatClientMailRouteSummary(existing));
+      return;
+    }
+    if (!isGroup) {
+      await reply(ctx, '该操作只能在客户专属群内执行；在私聊中可使用 `/mail list` 查看全部绑定。');
+      return;
+    }
+    if (sub === 'bind') {
+      if (rest.length === 0) {
+        await reply(ctx, '用法：`/mail bind <客户邮箱1> [客户邮箱2 ...]`');
+        return;
+      }
+      const route = await bindClientMailRoute(routesPath, {
+        chatId: ctx.msg.chatId,
+        label: groupName,
+        emails: rest,
+        disallowedEmails: disallowed,
+      });
+      await reply(
+        ctx,
+        `已为本群开启客户邮件自动对接（后续来信将不再发往通用邮件处理群）：\n\n${formatClientMailRouteSummary(route)}`,
+      );
+      return;
+    }
+    if (sub === 'add') {
+      if (rest.length === 0) {
+        await reply(ctx, '用法：`/mail add <客户邮箱1> [客户邮箱2 ...]`');
+        return;
+      }
+      const route = await addClientMailEmails(routesPath, {
+        chatId: ctx.msg.chatId,
+        label: groupName,
+        emails: rest,
+        disallowedEmails: disallowed,
+      });
+      await reply(ctx, `已追加客户邮箱：\n\n${formatClientMailRouteSummary(route)}`);
+      return;
+    }
+    if (sub === 'unbind') {
+      if (rest.length === 0) {
+        await reply(ctx, '用法：`/mail unbind <客户邮箱1> [客户邮箱2 ...]`');
+        return;
+      }
+      const { route, removed } = await unbindClientMailEmails(routesPath, {
+        chatId: ctx.msg.chatId,
+        emails: rest,
+        disallowedEmails: disallowed,
+      });
+      if (removed.length === 0) {
+        await reply(ctx, '本群绑定列表中未找到这些邮箱。');
+        return;
+      }
+      if (!route) {
+        await reply(
+          ctx,
+          `已解绑 ${removed.map((e) => `\`${e}\``).join('、')}，本群已无绑定邮箱，后续来信将回归通用邮件处理群。`,
+        );
+        return;
+      }
+      await reply(
+        ctx,
+        `已解绑 ${removed.map((e) => `\`${e}\``).join('、')}。\n\n${formatClientMailRouteSummary(route)}`,
+      );
+      return;
+    }
+    if (sub === 'remove') {
+      const deleted = await removeClientMailRoute(routesPath, ctx.msg.chatId, disallowed);
+      await reply(
+        ctx,
+        deleted
+          ? '已移除本群的客户邮件绑定，后续来信将回归通用邮件处理群。'
+          : '本群当前没有客户邮件绑定。',
+      );
+      return;
+    }
+    if (sub === 'on' || sub === 'off') {
+      const enabled = sub === 'on';
+      const updated = await setClientMailRouteEnabled(routesPath, ctx.msg.chatId, enabled, disallowed);
+      if (!updated) {
+        await reply(ctx, '本群尚未绑定客户邮箱，请先运行 `/mail bind <客户邮箱>`。');
+        return;
+      }
+      const note = enabled
+        ? '已开启本群客户邮件自动对接。'
+        : '已暂停本群客户邮件自动对接，后续来信将回归通用邮件处理群；如需仅群内提醒不写草稿请用 `/mail mode notify_only`。';
+      await reply(ctx, `${note}\n\n${formatClientMailRouteSummary(updated)}`);
+      return;
+    }
+    if (sub === 'mode') {
+      const rawMode = (rest[0] ?? '').toLowerCase();
+      let mode: ClientMailMode | null = null;
+      if (rawMode === 'auto_draft' || rawMode === 'draft' || rawMode === 'auto') {
+        mode = 'auto_draft';
+      } else if (rawMode === 'notify_only' || rawMode === 'notify') {
+        mode = 'notify_only';
+      }
+      if (!mode) {
+        await reply(ctx, '用法：`/mail mode auto_draft` 或 `/mail mode notify_only`');
+        return;
+      }
+      const updated = await setClientMailRouteMode(routesPath, ctx.msg.chatId, mode, disallowed);
+      if (!updated) {
+        await reply(ctx, '本群尚未绑定客户邮箱，请先运行 `/mail bind <客户邮箱>`。');
+        return;
+      }
+      await reply(ctx, `已切换本群邮件模式：\n\n${formatClientMailRouteSummary(updated)}`);
+      return;
+    }
+    await reply(ctx, usage);
+  } catch (err) {
+    if (err instanceof ClientMailRouteError) {
+      await reply(ctx, `❌ ${err.message}`);
+      return;
+    }
+    throw err;
+  }
 }
 
 async function handleTask(args: string, ctx: CommandContext): Promise<void> {
@@ -1990,6 +2197,21 @@ async function handleRemove(args: string, ctx: CommandContext): Promise<void> {
       return;
     }
     const chatId = ctx.msg.chatId;
+    // Fail-closed revocation coupling: persist mail-route pause FIRST so a broken
+    // client-mail-routes.json never leaves an active route behind after /remove group.
+    let pausedMailRoute = false;
+    try {
+      const paths = commandProfilePaths(ctx);
+      const routesPath = clientMailRoutesPathForProfileDir(paths.profileDir);
+      const rev = await pauseClientMailRouteForRevocation(routesPath, chatId);
+      pausedMailRoute = rev.paused;
+    } catch (err) {
+      await reply(
+        ctx,
+        `❌ 无法暂停本群的客户邮件自动对接路由（${err instanceof Error ? err.message : String(err)}），为防残留邮件权限已中止移除，请先修复 client-mail-routes.json。`,
+      );
+      return;
+    }
     let missing = false;
     await saveAccessConfig(ctx, (current) => {
       const list = new Set(current.allowedChats);
@@ -2001,10 +2223,20 @@ async function handleRemove(args: string, ctx: CommandContext): Promise<void> {
       };
     });
     if (missing) {
-      await reply(ctx, '✅ 当前群本来就不在响应名单里，无需移除。');
+      await reply(
+        ctx,
+        pausedMailRoute
+          ? '✅ 当前群原本不在响应名单里，同时已同步暂停本群的客户邮件自动对接。'
+          : '✅ 当前群本来就不在响应名单里，无需移除。',
+      );
       return;
     }
-    await reply(ctx, '✅ 已把当前群移出响应群名单。');
+    await reply(
+      ctx,
+      pausedMailRoute
+        ? '✅ 已把当前群移出响应群名单，并同步暂停本群的客户邮件自动对接。'
+        : '✅ 已把当前群移出响应群名单。',
+    );
     return;
   }
 

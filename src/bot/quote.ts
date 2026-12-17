@@ -229,6 +229,61 @@ export async function fetchTopicContext(
 }
 
 /**
+ * Fetch recent chronological messages from a group chat (`container_id_type=chat`)
+ * for bounded read-only background context (e.g. client-group mail drafting).
+ */
+export async function fetchChatContext(
+  channel: LarkChannel,
+  chatId: string,
+  opts: { maxMessages: number; throwOnError?: boolean },
+): Promise<QuotedContext[]> {
+  const limit = Math.max(1, Math.min(25, Math.floor(opts.maxMessages)));
+  let items: ApiMessageItem[] = [];
+  try {
+    const res = await channel.rawClient.im.v1.message.list({
+      params: {
+        container_id_type: 'chat',
+        container_id: chatId,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: Math.min(50, limit * 2),
+      },
+    });
+    const code = (res as { code?: number })?.code;
+    if (typeof code === 'number' && code !== 0) {
+      const err = Object.assign(new Error(`feishu_code_${code}`), { code });
+      throw err;
+    }
+    const data = (res as {
+      data?: { items?: ApiMessageItem[]; messages?: ApiMessageItem[] };
+    }).data;
+    items = data?.items ?? data?.messages ?? [];
+  } catch (err) {
+    log.warn('chat-context', 'context-fetch-failed', {
+      chatId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    if (opts.throwOnError) throw err;
+    return [];
+  }
+
+  const relevant = items
+    .filter((m) => m.message_id && !(m as { deleted?: boolean }).deleted)
+    .slice(0, limit)
+    .reverse();
+
+  const out: QuotedContext[] = [];
+  for (const item of relevant) {
+    const fetchSubMessages = async (mid: string): Promise<ApiMessageItem[]> => {
+      const source = mid === item.message_id ? [item] : await fetchSubTreeItems(channel, mid);
+      return source.map(preExpandInteractive);
+    };
+    const quoted = await normalizeItemToQuoted(channel, item, fetchSubMessages);
+    if (quoted && quoted.content.trim()) out.push(quoted);
+  }
+  return out;
+}
+
+/**
  * Fetch a nested sub-message's items for merge_forward expansion. Unlike a
  * best-effort context fetch, this RE-THROWS on failure: the SDK's
  * convertMergeForward turns a throw into the `<forwarded_messages
