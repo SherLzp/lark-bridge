@@ -1,9 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BRIDGE_LARGE_FILE_DELIVERY,
   BRIDGE_SYSTEM_PROMPT,
   buildBridgeSystemPrompt,
   prefixBridgeSystemPrompt,
 } from '../../../src/agent/bridge-system-prompt';
+
+describe('bridge large file delivery rules', () => {
+  it('defaults to private cloud object storage with verified presigned links instead of Lark Drive', () => {
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('私有云存储');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('预签名下载链接');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('SHA-256');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('不要默认上传到飞书云盘');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('不要把私有或客户文件放进公开桶');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('不要创建公开链接');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).not.toContain('若需上传到云盘');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain(BRIDGE_LARGE_FILE_DELIVERY);
+  });
+
+  it('guards external links against PII/secrets and allows Lark Drive only when explicitly named', () => {
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('个人编号');
+    expect(BRIDGE_LARGE_FILE_DELIVERY).toContain('仅当用户明确指定现有云盘文件或目录时');
+  });
+});
 
 describe('bridge system prompt bot collaboration rules', () => {
   it('states that bots only receive messages via a real structured mention', () => {

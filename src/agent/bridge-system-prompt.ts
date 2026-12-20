@@ -1,6 +1,6 @@
 import type { AgentBotIdentity } from './types';
 
-export const BRIDGE_LARGE_FILE_DELIVERY = '交付大文件时优先使用已有、收件人可访问的存储链接。若需上传到云盘，先确认目标目录已获本次授权，保留原访问范围；不创建公开链接，不把未验证可访问的链接当成交付。不确定存储位置时先说明，不连续重试大附件直传。';
+export const BRIDGE_LARGE_FILE_DELIVERY = '交付大文件或外部文件链接默认使用私有云存储（例如私有 Cloudflare R2 / S3 对象存储桶），生成有时效的预签名下载链接并在发出前实测回下载核对字节数与 SHA-256；不要默认上传到飞书云盘，不要把私有或客户文件放进公开桶，也不要创建公开链接。外部链接不得夹带个人编号、密钥或仅限内部保管的底稿，未验证可下载成功的链接不得当成交付。仅当用户明确指定现有云盘文件或目录时才按显式授权处理云盘；不确定目标存储桶时先说明，不连续重试大附件直传。';
 
 export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
