@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentEvent } from '../agent/types';
-import { maskEmails } from '../card/mask-email';
+import { isMessageAuditReject } from '../core/message-audit';
 import { markdownPost } from '../card/markdown-post';
 import { log } from '../core/logger';
 import type { CotClient } from './cot';
@@ -13,6 +13,7 @@ export async function* forwardCommentary(
   runId: string,
   originMessageId: string,
   replyInThread = false,
+  onAuditRejected?: () => Promise<void>,
 ): AsyncIterable<AgentEvent> {
   for await (const evt of events) {
     if (evt.type !== 'text' || !evt.progressId) {
@@ -22,7 +23,7 @@ export async function* forwardCommentary(
     // The translator ends each message with a blank-line separator so that the
     // final/interruption backlog reads as separate paragraphs. A standalone
     // reply is its own message, so it must not carry those trailing newlines.
-    const characters = Array.from(maskEmails(evt.delta).replace(/\n+$/, ''));
+    const characters = Array.from(evt.delta.replace(/\n+$/, ''));
     let offset = 0;
     try {
       // Unicode-safe chunks stay well below the provider's serialized byte limit.
@@ -45,13 +46,17 @@ export async function* forwardCommentary(
             log.info('commentary', 'sent', { progressId: evt.progressId, messageId: receipt.message_id });
             break;
           } catch (err) {
-            if (attempt >= 2 || (err as { retryable?: boolean } | null)?.retryable === false) throw err;
+            if (isMessageAuditReject(err) || attempt >= 2 || (err as { retryable?: boolean } | null)?.retryable === false) throw err;
             await delay(attempt === 0 ? 1_000 : 3_000);
           }
         }
       }
       yield { ...evt, delivered: true };
     } catch (err) {
+      if (isMessageAuditReject(err)) {
+        await onAuditRejected?.();
+        continue; // Never fold a policy-rejected chunk back into the final reply.
+      }
       log.warn('commentary', 'delivery-failed', {
         progressId: evt.progressId, err: err instanceof Error ? err.message : String(err),
       });

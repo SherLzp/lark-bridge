@@ -45,6 +45,7 @@ import {
   getShowToolCalls,
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
+import { createAuditReporter, isMessageAuditReject } from '../core/message-audit';
 import { log, reportMetric, withTrace } from '../core/logger';
 import { MediaCache } from '../media/cache';
 import {
@@ -146,6 +147,7 @@ function urlFromObj(m: unknown): string | undefined {
 
 function isSuppressedSdkMessage(msg: unknown): boolean {
   if (Array.isArray(msg)) return msg.some(isSuppressedSdkMessage);
+  if (isMessageAuditReject(msg)) return true;
   const code = codeFromObj(msg);
   if (code === undefined) return false;
   if (SUPPRESSED_API_ERROR_CODES.has(code)) return true;
@@ -1323,8 +1325,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
   lastRunModelByScope.set(scope, modelSelection);
   const handle = execution.handle;
+  const reportAudit = createAuditReporter(async (text) => {
+    const receipt = await channel.send(chatId, { markdown: text }, sendOpts);
+    requireMessageReceipt(receipt, 'content audit notice');
+  });
   const eventStream = forwardCommentary(
     execution.subscribe(), cotClient, execution.runId, sendOpts.replyTo, sendOpts.replyInThread,
+    () => reportAudit('progress'),
   );
   if (flow.resumeFrom) {
     log.info('session', 'resume', { sessionId: flow.resumeFrom, cwd });
@@ -1400,8 +1407,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     : {};
 
   const finishReply = async (state: RunState): Promise<void> => {
-    await sendFinalReply({ channel, chatId, scope, state, replyMode, sendOpts, cardRenderOptions });
-    if (nativeId && state.terminal === 'done' && state.finalText && !handle.interrupted) {
+    const delivered = await sendFinalReply({
+      channel, chatId, scope, state, replyMode, sendOpts, cardRenderOptions,
+      onAuditRejected: () => reportAudit('reply'),
+    });
+    if (delivered && nativeId && state.terminal === 'done' && state.finalText && !handle.interrupted) {
       flow.imHandoff?.delivered(nativeId, state.finalText);
     }
   };
@@ -1410,10 +1420,24 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // immediate acknowledgement on the exact triggering message, while process
   // cards may not appear until the first agent event or provider round trip.
   const reactionPromise = addWorkingReaction(channel, lastMsg.messageId);
+  let streamAudited = false;
+  const onStreamAudit = async (): Promise<void> => {
+    streamAudited = true;
+    await reportAudit(profile.agentKind === 'codex' ? 'progress' : 'reply');
+  };
+  const writeProgress = async (write: () => Promise<void>): Promise<void> => {
+    if (streamAudited) return;
+    try { await write(); }
+    catch (err) {
+      if (!isMessageAuditReject(err)) throw err;
+      await onStreamAudit();
+    }
+  };
 
   try {
     if (cotEnabled) {
-      const recovery = new ProgressRecovery(cotClient, sendOpts.replyTo, sendOpts.replyInThread);
+      const recovery = new ProgressRecovery(cotClient, sendOpts.replyTo, sendOpts.replyInThread,
+        () => reportAudit('progress'));
       const cotPublisher = new CotPublisher({
         client: cotClient,
         chatId,
@@ -1426,12 +1450,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         scope,
         inputPreview: lastMsg.content,
         replyInThread: sendOpts.replyInThread,
+        onAuditRejected: async () => {
+          recovery.stopForAudit();
+          await reportAudit('progress');
+        },
         onDegraded: (reason) => {
           recovery.start(reason);
         },
       });
       await cotPublisher.start();
-      if (!cotPublisher.disabled) {
+      if (!cotPublisher.disabled || cotPublisher.degradedReason === 'content_audit_rejected') {
         const cotDone = consumeCotEvents(execution.subscribe(), cotPublisher, {
           detail: cotMessages,
           showTools: getShowToolCalls(controls.cfg),
@@ -1447,7 +1475,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         );
         await cotDone;
         try {
-          await finishReply(finalAnswerOnlyState(finalState));
+          // Without a separately classified final, the text blocks are the same audited stream.
+          if (!cotPublisher.contentAuditBlocked || finalState.finalText) {
+            await finishReply(finalAnswerOnlyState(finalState));
+          }
         } finally {
           await recovery.finish(finalState.terminal);
         }
@@ -1472,7 +1503,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
-                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                await writeProgress(() => ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions)));
                 await renderDone;
               },
             },
@@ -1490,7 +1521,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (cardCtrl) {
-            await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
+            const ctrl = cardCtrl;
+            await writeProgress(() => ctrl.update(renderCard(filterForPrefs(state), cardRenderOptions)));
           }
         },
       );
@@ -1500,8 +1532,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           progress,
           renderDone,
           producerStarted: () => producerStarted,
+          onAuditRejected: onStreamAudit,
           fallback: async (state) => {
-            if (controls.profileConfig.agentKind === 'codex') return;
+            if (streamAudited || controls.profileConfig.agentKind === 'codex') return;
             if (renderText(filterForPrefs(state)).trim() === '') return;
             await channel.send(
               chatId,
@@ -1511,11 +1544,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           },
         });
       } catch (err) {
-        if (controls.profileConfig.agentKind !== 'codex') throw err;
-        log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
+        if (isMessageAuditReject(err)) await onStreamAudit();
+        else if (controls.profileConfig.agentKind !== 'codex') throw err;
+        else log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
-      if (controls.profileConfig.agentKind === 'codex') {
+      if (controls.profileConfig.agentKind === 'codex' && (!streamAudited || latestState.finalText)) {
         await finishReply(finalReplyState(progress, filterForPrefs(latestState)));
       }
     } else if (replyMode === 'markdown') {
@@ -1530,7 +1564,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               producerStarted = true;
               if (progress.abandoned()) return;
               markdownCtrl = ctrl;
-              await ctrl.setContent(renderText(filterForPrefs(latestState)));
+              await writeProgress(() => ctrl.setContent(renderText(filterForPrefs(latestState))));
               await renderDone;
             },
           },
@@ -1547,7 +1581,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (markdownCtrl) {
-            await markdownCtrl.setContent(renderText(filterForPrefs(state)));
+            const ctrl = markdownCtrl;
+            await writeProgress(() => ctrl.setContent(renderText(filterForPrefs(state))));
           }
         },
       );
@@ -1557,8 +1592,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           progress,
           renderDone,
           producerStarted: () => producerStarted,
+          onAuditRejected: onStreamAudit,
           fallback: async (state) => {
-            if (controls.profileConfig.agentKind === 'codex') return;
+            if (streamAudited || controls.profileConfig.agentKind === 'codex') return;
             const body = renderText(filterForPrefs(state));
             if (body.trim()) {
               await channel.send(chatId, { markdown: body }, sendOpts);
@@ -1566,11 +1602,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           },
         });
       } catch (err) {
-        if (controls.profileConfig.agentKind !== 'codex') throw err;
-        log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
+        if (isMessageAuditReject(err)) await onStreamAudit();
+        else if (controls.profileConfig.agentKind !== 'codex') throw err;
+        else log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
-      if (controls.profileConfig.agentKind === 'codex') {
+      if (controls.profileConfig.agentKind === 'codex' && (!streamAudited || latestState.finalText)) {
         await finishReply(finalReplyState(progress, filterForPrefs(latestState)));
       }
     } else {
@@ -1589,7 +1626,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       await finishReply(profile.agentKind === 'codex' ? finalAnswerOnlyState(filtered) : filtered);
     }
   } catch (err) {
-    log.fail('stream', err);
+    if (isMessageAuditReject(err)) await reportAudit('reply');
+    else log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
@@ -1755,7 +1793,8 @@ async function sendFinalReply(input: {
   replyMode: ReturnType<typeof getMessageReplyMode>;
   sendOpts: { replyTo: string; replyInThread?: boolean };
   cardRenderOptions: { signCallback?: (action: string) => string };
-}): Promise<void> {
+  onAuditRejected: () => Promise<void>;
+}): Promise<boolean> {
   const body = renderText(input.state);
 
   // Nothing deliverable to send (agent produced no text on a clean finish;
@@ -1763,50 +1802,42 @@ async function sendFinalReply(input: {
   // rather than post an empty card that renders as "(no content)".
   if (!body.trim()) {
     log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
-    return;
+    return false;
   }
 
-  if (input.replyMode === 'card') {
-    const result = await input.channel.send(
-      input.chatId,
-      { card: renderCard(input.state, input.cardRenderOptions) },
-      input.sendOpts,
-    );
-    requireMessageReceipt(result, 'card');
-    log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
-  } else if (input.replyMode === 'markdown') {
-    if (body.trim()) {
-      const result = await input.channel.send(
-        input.chatId,
-        { markdown: body },
-        input.sendOpts,
-      );
-      requireMessageReceipt(result, 'markdown');
-      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
-    }
-  } else if (body.trim()) {
-    const result = await input.channel.send(
-      input.chatId,
-      { markdown: body },
-      input.sendOpts,
-    );
-    requireMessageReceipt(result, 'text');
-    log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+  const payload = input.replyMode === 'card'
+    ? { card: renderCard(input.state, input.cardRenderOptions) }
+    : { markdown: body };
+  try {
+    const result = await input.channel.send(input.chatId, payload, input.sendOpts);
+    requireMessageReceipt(result, input.replyMode);
+    log.info('outbound', 'sent', outboundLogFields(input, input.replyMode, body, result));
+  } catch (err) {
+    if (!isMessageAuditReject(err)) throw err;
+    await input.onAuditRejected();
+    return false;
   }
 
   if (input.state.terminal === 'done' && !body.trimEnd().endsWith(COMPLETION_MARKER)) {
-    const result = await input.channel.send(
-      input.chatId,
-      { markdown: COMPLETION_MARKER },
-      input.sendOpts,
-    );
-    requireMessageReceipt(result, 'completion marker');
-    log.info(
-      'outbound',
-      'sent',
-      outboundLogFields(input, 'completion-marker', COMPLETION_MARKER, result),
-    );
+    try {
+      const result = await input.channel.send(
+        input.chatId,
+        { markdown: COMPLETION_MARKER },
+        input.sendOpts,
+      );
+      requireMessageReceipt(result, 'completion marker');
+      log.info(
+        'outbound',
+        'sent',
+        outboundLogFields(input, 'completion-marker', COMPLETION_MARKER, result),
+      );
+    } catch (err) {
+      if (!isMessageAuditReject(err)) throw err;
+      // The answer itself already has a receipt.
+      log.warn('outbound', 'audit-rejected', { part: 'completion-marker' });
+    }
   }
+  return true;
 }
 
 function requireMessageReceipt(result: { messageId?: string }, type: string): void {
@@ -1966,11 +1997,15 @@ async function awaitRenderAwareStream(input: {
   progress: LazyProgressStream;
   renderDone: Promise<RunState>;
   producerStarted: () => boolean;
+  onAuditRejected: () => Promise<void>;
   fallback: (state: RunState) => Promise<void>;
 }): Promise<void> {
   const streamResult = input.progress.settled.then(
     () => ({ kind: 'stream' as const, ok: true as const }),
-    (err) => ({ kind: 'stream' as const, ok: false as const, err }),
+    async (err) => {
+      if (isMessageAuditReject(err)) await input.onAuditRejected();
+      return { kind: 'stream' as const, ok: false as const, err };
+    },
   );
   const renderResult = input.renderDone.then(
     (state) => ({ kind: 'render' as const, ok: true as const, state }),
@@ -1979,9 +2014,10 @@ async function awaitRenderAwareStream(input: {
   const first = await Promise.race([streamResult, renderResult]);
   if (!first.ok) {
     if (first.kind === 'stream') {
-      log.fail('stream', first.err, { mode: input.mode, step: 'stream' });
+      if (!isMessageAuditReject(first.err)) log.fail('stream', first.err, { mode: input.mode, step: 'stream' });
       const rendered = await renderResult;
       if (!rendered.ok) throw rendered.err;
+      if (isMessageAuditReject(first.err)) return;
       await runFallbackReply(input.mode, rendered.state, input.fallback);
       return;
     }
@@ -2019,7 +2055,7 @@ async function awaitRenderAwareStream(input: {
         graceMs: STREAM_TERMINAL_GRACE_MS,
       });
       void streamResult.then((result) => {
-        if (!result.ok) {
+        if (!result.ok && !isMessageAuditReject(result.err)) {
           log.fail('stream', result.err, { mode: input.mode, step: 'stream-terminal-late' });
         }
       });
@@ -2035,6 +2071,7 @@ async function awaitRenderAwareStream(input: {
   }
 
   if (!terminal.ok) {
+    if (isMessageAuditReject(terminal.err)) return;
     // A stream that failed before producing anything delivered nothing, so the
     // reply still has to go out; one that failed later already showed its
     // content and the error is the caller's to handle.
@@ -2052,6 +2089,7 @@ async function runFallbackReply(
   try {
     await fallback(state);
   } catch (err) {
+    if (isMessageAuditReject(err)) throw err;
     log.fail('stream', err, { mode, step: 'fallback' });
   }
 }

@@ -1,3 +1,4 @@
+import { isMessageAuditReject } from '../core/message-audit';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -198,7 +199,7 @@ interface ResumeCandidate {
 
 const RESUME_CANDIDATE_TTL_MS = 10 * 60 * 1000;
 const resumeCandidates = new Map<string, ResumeCandidate>();
-const AUDIT_SAFE_COMMAND_REPLY = '命令已处理。';
+const AUDIT_SAFE_COMMAND_REPLY = '飞书内容审核拦截了这条命令的回复。';
 const RESUME_APPLIED_REPLY = '已完成，请继续发送下一条消息。';
 
 const handlers: Record<string, Handler> = {
@@ -496,7 +497,8 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   try {
     await h(args, ctx);
   } catch (err) {
-    log.fail('command', err, { cmd });
+    if (isMessageAuditReject(err)) await reply(ctx, AUDIT_SAFE_COMMAND_REPLY);
+    else log.fail('command', err, { cmd });
     reportMetric('command_fail', 1, { step: 'dispatch' });
   }
   return true;
@@ -527,7 +529,8 @@ export async function runCommandHandler(
   try {
     await h(args, ctx);
   } catch (err) {
-    log.fail('command', err, { cmd: name });
+    if (isMessageAuditReject(err)) await reply(ctx, AUDIT_SAFE_COMMAND_REPLY);
+    else log.fail('command', err, { cmd: name });
     reportMetric('command_fail', 1, { step: 'handler' });
   }
   return true;
@@ -542,7 +545,8 @@ async function reply(ctx: CommandContext, markdown: string): Promise<void> {
   try {
     await ctx.channel.send(ctx.msg.chatId, { markdown }, commandReplyOptions(ctx));
   } catch (err) {
-    log.fail('command', err, { step: 'reply' });
+    if (isMessageAuditReject(err)) log.warn('command', 'audit-rejected', { step: 'reply' });
+    else log.fail('command', err, { step: 'reply' });
     reportMetric('command_fail', 1, { step: 'reply' });
     if (!isMessageAuditReject(err) || markdown === AUDIT_SAFE_COMMAND_REPLY) return;
     try {
@@ -563,14 +567,6 @@ function commandReplyOptions(ctx: CommandContext): { replyTo: string; replyInThr
     replyTo: ctx.msg.messageId,
     ...(ctx.chatMode === 'topic' && ctx.msg.threadId ? { replyInThread: true as const } : {}),
   };
-}
-
-function isMessageAuditReject(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const record = err as Record<string, unknown>;
-  if (record.code === 230028) return true;
-  const message = String(record.message ?? record.msg ?? '');
-  return /not pass the audit/i.test(message);
 }
 
 function expandTilde(p: string): string {

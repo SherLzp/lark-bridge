@@ -460,6 +460,44 @@ describe('markdown stream startup failures', () => {
     );
   }, 10_000);
 
+  it.each(['card','markdown','text'] as const)('reports an audited %s final instead of sending Over or rewriting it', async (messageReply) => {
+    const original='Send to ops+contact@example.org, @Alice.';
+    const h=await createHarness({ messageReply, events:[
+      {type:'final_text',content:original},{type:'done',terminationReason:'normal'},
+    ], send:async (_chat, content) => {
+      if (JSON.stringify(content).includes(original)) {
+        throw Object.assign(new Error('request failed'), {cause:{response:{data:{code:230028,msg:'audit rejected'}}}});
+      }
+      return {messageId:'om_safe_notice'};
+    } });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_audit','run'));
+    await waitFor(() => h.channel.sent.length >= 2);
+    expect(h.channel.sent).toHaveLength(2);
+    expect(JSON.stringify(h.channel.sent[0]?.content)).toContain(original);
+    expect(h.channel.sent[1]?.options).toMatchObject({replyTo:'om_audit'});
+    expect(markdownAt(h.channel,1)).toMatch(/飞书.*审核.*回复/);
+    expect(markdownAt(h.channel,1)).not.toMatch(/example|Over/);
+  });
+
+  it('does not replay an audited progress stream or suppress a separately deliverable final', async () => {
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'Previously unconfirmed ops@example.org' },
+        { type: 'final_text', content: 'The checks have finished.' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async () => { throw Object.assign(new Error('content audit'), { code: 230028 }); },
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_progress_audit', 'run'));
+    await waitFor(() => h.channel.sent.length === 3);
+    expect(markdownAt(h.channel, 0)).toContain('进度');
+    expect(markdownAt(h.channel, 1)).toBe('The checks have finished.');
+    expect(markdownAt(h.channel, 2)).toBe('🏁 Over');
+    expect(JSON.stringify(h.channel.sent)).not.toContain('ops@example.org');
+  });
+
   it('sends the final reply followed by a distinct Over marker', async () => {
     const visibleProgress: string[] = [];
     const h = await createHarness({

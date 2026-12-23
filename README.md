@@ -169,6 +169,8 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 
 DMs do not require an @ mention. Groups and topic groups require `@bot` by default; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
 
+Replies, cards and progress keep email addresses and literal @ handles intact. Plain `@name` does not notify a member; use an explicit Lark mention. If Lark rejects content under its tenant audit, the bridge reports it in the original conversation rather than rewriting the address or resending rejected content in another format.
+
 After a network drop, the SDK reconnects only the WebSocket. Active Agent runs
 and messages already queued by the Bridge stay in place. This is separate from
 an operator-requested profile reconnect or service restart.

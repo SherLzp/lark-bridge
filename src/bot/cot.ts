@@ -3,7 +3,7 @@ import type { CotMessagesMode, TenantBrand } from '../config/schema';
 import { log } from '../core/logger';
 import { toolHeaderText } from '../card/tool-render';
 import { markdownPost } from '../card/markdown-post';
-import { maskEmails } from '../card/mask-email';
+import { isMessageAuditReject } from '../core/message-audit';
 import type { RunState } from '../card/run-state';
 
 const ENDPOINTS: Record<TenantBrand, string> = {
@@ -108,6 +108,9 @@ export class CotClient {
       },
     });
     const text = await resp.text();
+    if (cotFailureCode(text) === 230028 || (!resp.ok && isMessageAuditReject(new Error(cotFailureDetail(text))))) {
+      throw Object.assign(new Error('Lark rejected this message during content audit'), { code: 230028, retryable: false });
+    }
     if (!resp.ok) {
       // The body carries the server's own code/msg; without it a rejected
       // batch is an opaque "HTTP 400" that cannot be diagnosed from logs.
@@ -204,6 +207,8 @@ export class CotPublisher {
   ref: CotRef | undefined;
   disabled = false;
   degradedReason: string | undefined;
+  // An actual update carried authored content; bubble creation/completion did not.
+  contentAuditBlocked = false;
   private buffer: CotEvent[] = [];
   private flushing: Promise<void> | undefined;
   private finishing = false;
@@ -215,6 +220,7 @@ export class CotPublisher {
   private bubbleEvents = 0;
   private retryIndex = 0;
   private retryAt = 0;
+  private readonly onAuditRejected?: () => Promise<void>;
   private readonly onDegraded?: (reason: string) => void;
 
   constructor(opts: {
@@ -226,6 +232,7 @@ export class CotPublisher {
     inputPreview: string;
     replyInThread?: boolean;
     onDegraded?: (reason: string) => void;
+    onAuditRejected?: () => Promise<void>;
   }) {
     this.client = opts.client;
     this.chatId = opts.chatId;
@@ -235,6 +242,15 @@ export class CotPublisher {
     this.inputPreview = opts.inputPreview;
     this.replyInThread = opts.replyInThread ?? false;
     this.onDegraded = opts.onDegraded;
+    this.onAuditRejected = opts.onAuditRejected;
+  }
+
+  private async stopForAudit(contentBlocked = false): Promise<void> {
+    this.disabled = true;
+    this.degradedReason = 'content_audit_rejected';
+    this.contentAuditBlocked ||= contentBlocked;
+    this.buffer.length = 0;
+    await this.onAuditRejected?.();
   }
 
   async start(): Promise<void> {
@@ -275,6 +291,10 @@ export class CotPublisher {
       created = await this.client.create(this.chatId, this.originMessageId);
     } catch (err) {
       this.disabled = true;
+      if (isMessageAuditReject(err)) {
+        await this.stopForAudit();
+        return undefined;
+      }
       log.warn('cot', 'create-failed', { err: err instanceof Error ? err.message : String(err) });
       return undefined;
     }
@@ -407,12 +427,20 @@ export class CotPublisher {
       this.heartbeat = undefined;
     }
     await this.flush();
-    if (this.disabled || !this.ref) return;
+    if (!this.ref) return;
+    if (this.disabled) {
+      if (this.degradedReason === 'content_audit_rejected') await this.completeBubble(this.ref, 'error');
+      return;
+    }
     try {
       await this.client.complete(this.ref, reason);
       log.info('cot', 'completed', { cotId: this.ref.cotId, reason });
     } catch (err) {
       this.disabled = true;
+      if (isMessageAuditReject(err)) {
+        await this.stopForAudit();
+        return;
+      }
       this.degradedReason = cotErrorReason(err);
       log.warn('cot', 'complete-failed', { err: this.degradedReason });
       this.onDegraded?.(this.degradedReason);
@@ -441,7 +469,7 @@ export class CotPublisher {
       if (!this.finishing && this.bubbleStartedAt && Date.now() - this.bubbleStartedAt >= COT_BUBBLE_ROTATE_MS) {
         if (!(await this.rotate('age-limit'))) {
           this.disabled = true;
-          this.onDegraded?.(this.degradedReason ?? 'bubble rotation failed');
+          if (this.degradedReason !== 'content_audit_rejected') this.onDegraded?.(this.degradedReason ?? 'bubble rotation failed');
           return;
         }
       }
@@ -468,6 +496,10 @@ export class CotPublisher {
         this.retryAt = 0;
       })
       .catch(async (err: unknown) => {
+        if (isMessageAuditReject(err)) {
+          await this.stopForAudit(true);
+          return; // A different progress surface must not replay this batch.
+        }
         const reason = cotErrorReason(err);
         if (isMessageEditLimit(err)) {
           log.warn('cot', 'edit-limit', { err: reason, updates: this.bubbleUpdates });
@@ -475,8 +507,10 @@ export class CotPublisher {
           this.buffer.unshift(...events);
           if (await this.rotate('edit-limit')) return;
           this.disabled = true;
-          this.degradedReason = reason;
-          this.onDegraded?.(reason);
+          if (this.degradedReason !== 'content_audit_rejected') {
+            this.degradedReason = reason;
+            this.onDegraded?.(reason);
+          }
           return;
         }
         if (isTransportFailure(err) && this.retryIndex < COT_UPDATE_RETRY_DELAYS_MS.length) {
@@ -622,7 +656,7 @@ export async function consumeCotEvents(
         // commentary and from tools even when detailed display is disabled.
         if (evt.type === 'activity') closeTextIfNeeded();
         const delta = evt.type === 'activity'
-          ? `${maskEmails([evt.title, evt.detail].filter(Boolean).join('\n')).replace(/[\\*_`[\]<>]/gu, '\\$&')}\n`
+          ? `${[evt.title, evt.detail].filter(Boolean).join('\n').replace(/[\\*_`[\]<>]/gu, '\\$&')}\n`
           : evt.delta;
         latestProgress = ((textMessageOpen ? latestProgress : '') + delta).slice(-1500);
         opts.onStatus?.(`执行中。\n\n${latestProgress}`);

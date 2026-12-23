@@ -1,0 +1,414 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index 923b5355b4460746f1f047f7c64500ce719c8a63..97b9f2d5b7c02658e4f0b154e43f2d84de0d7ca3 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -3103,7 +3103,24 @@ function detectMentionAllInContent(content) {
+ * Classify a raw error (typically from axios/fetch or a Feishu API response)
+ * into a LarkChannelError with a stable code.
+ */
++function messageAuditError(err) {
++	if (err?.code === "content_audit_rejected") return err;
++	const data = err?.response?.data ?? err?.data;
++	const code = data?.code ?? err?.code;
++	const message = data?.msg ?? err?.msg ?? err?.message;
++	if (code === 230028 || code === "230028" || typeof message === "string" && /not pass the audit/i.test(message))
++		return new LarkChannelError("content_audit_rejected", "Lark rejected this message during content audit");
++}
++function checkedMessageResult(result) {
++	if (result?.code) {
++		const audit = messageAuditError(result);
++		if (audit) throw audit;
++	}
++	return result;
++}
+ function classifyError(err, context) {
++	const audit = messageAuditError(err);
++	if (audit) return audit;
+ 	if (err instanceof LarkChannelError) return err;
+ 	return new LarkChannelError(inferCode(err), extractMessage(err), {
+ 		cause: err,
+@@ -3903,6 +3920,7 @@ const DEFAULT_THROTTLE_CHARS$1 = 50;
+ * known state is kept and an error footer element is appended.
+ */
+ var CardStreamControllerImpl = class {
++	auditFailure;
+ 	sender;
+ 	to;
+ 	idType;
+@@ -3960,15 +3978,24 @@ var CardStreamControllerImpl = class {
+ 		if (!this._messageId) return;
+ 		const snapshot = this._current;
+ 		await this.queue.enqueue(async () => {
+-			await this.sender.patchCard(this._messageId, snapshot);
++			if (this.auditFailure) return;
++			try {
++				await this.sender.patchCard(this._messageId, snapshot);
++			} catch (e) {
++				this.auditFailure = messageAuditError(e);
++				if (!this.auditFailure) throw e;
++			}
+ 		});
+ 	}
+ 	async completeTerminal() {
+ 		await this.throttle.flushNow();
+ 		await this.queue.drain();
++		if (this.auditFailure) throw this.auditFailure;
+ 	}
+ 	async failTerminal(_err) {
+ 		this.throttle.dispose();
++		await this.queue.drain();
++		if (this.auditFailure) throw this.auditFailure;
+ 		const withFooter = appendErrorFooter(this._current);
+ 		await this.queue.enqueue(async () => {
+ 			try {
+@@ -4074,6 +4101,7 @@ function buildStreamingCard(initialText) {
+ * return; follow-up cards are tracked internally.
+ */
+ var MarkdownStreamControllerImpl = class {
++	auditFailure;
+ 	sender;
+ 	to;
+ 	idType;
+@@ -4147,6 +4175,8 @@ var MarkdownStreamControllerImpl = class {
+ 				await this.pushSnapshot();
+ 			} catch (e) {
+ 				this.streamingFailed = true;
++				this.auditFailure = messageAuditError(e);
++				if (this.auditFailure) return;
+ 				this.sender.logger.warn?.("[stream] update failed", e);
+ 			}
+ 		});
+@@ -4174,7 +4204,10 @@ var MarkdownStreamControllerImpl = class {
+ 		await this.sender.updateCardElementContent(this.cardId, ELEMENT_ID, head, ++this.sequence);
+ 		try {
+ 			await this.sender.finishStreamingCard(this.cardId, ++this.sequence, truncateSummary(head));
+-		} catch {}
++		} catch (e) {
++			const audit = messageAuditError(e);
++			if (audit) throw audit;
++		}
+ 		const cardSpec = buildStreamingCard(tail || "...");
+ 		const newCardId = await this.sender.createCardInstance(cardSpec);
+ 		const newMessageId = await this.sender.sendCardByReference(this.to, this.idType, newCardId, this.opts);
+@@ -4187,6 +4220,10 @@ var MarkdownStreamControllerImpl = class {
+ 		await this.throttle.flushNow();
+ 		await this.queue.drain();
+ 		if (!this.cardId) return;
++		if (this.auditFailure) {
++			try { await this.sender.finishStreamingCard(this.cardId, ++this.sequence); } catch {}
++			throw this.auditFailure;
++		}
+ 		if (!this.content && !this.streamingFailed) {
+ 			await this.queue.enqueue(async () => {
+ 				try {
+@@ -4198,11 +4235,15 @@ var MarkdownStreamControllerImpl = class {
+ 		try {
+ 			await this.sender.finishStreamingCard(this.cardId, ++this.sequence, truncateSummary(this.content || DEFAULT_EMPTY));
+ 		} catch (e) {
++			const audit = messageAuditError(e);
++			if (audit) throw audit;
+ 			this.sender.logger.warn?.("[stream] finishStreamingCard failed", e);
+ 		}
+ 	}
+ 	async failTerminal(_err) {
+ 		this.throttle.dispose();
++		await this.queue.drain();
++		if (this.auditFailure) throw this.auditFailure;
+ 		if (!this.cardId) return;
+ 		this.content = (this.content || "") + ERROR_FOOTER;
+ 		await this.queue.enqueue(async () => {
+@@ -4448,7 +4489,7 @@ var OutboundSender = class {
+ 			content: JSON.stringify(args.content)
+ 		};
+ 		if (args.replyTo) {
+-			const id = (await this.client.im.v1.message.reply({
++			const id = checkedMessageResult(await this.client.im.v1.message.reply({
+ 				path: { message_id: args.replyTo },
+ 				data: {
+ 					content: payload.content,
+@@ -4459,7 +4500,7 @@ var OutboundSender = class {
+ 			if (!id) throw new LarkChannelError("unknown", "message_id missing from reply response");
+ 			return id;
+ 		}
+-		const id = (await this.client.im.v1.message.create({
++		const id = checkedMessageResult(await this.client.im.v1.message.create({
+ 			params: { receive_id_type: args.idType },
+ 			data: payload
+ 		})).data?.message_id;
+@@ -4472,10 +4513,10 @@ var OutboundSender = class {
+ 	* text streaming (use native cardkit streaming below for that).
+ 	*/
+ 	async patchCard(messageId, card) {
+-		await this.client.im.v1.message.patch({
++		checkedMessageResult(await this.client.im.v1.message.patch({
+ 			path: { message_id: messageId },
+ 			data: { content: JSON.stringify(card) }
+-		});
++		}));
+ 	}
+ 	/**
+ 	* Create a card instance via cardkit.v1.card.create. Used to get a
+@@ -4483,7 +4524,7 @@ var OutboundSender = class {
+ 	* native streaming APIs (cardElement.content for typewriter effect).
+ 	*/
+ 	async createCardInstance(spec) {
+-		const cardId = (await this.client.cardkit.v1.card.create({ data: {
++		const cardId = checkedMessageResult(await this.client.cardkit.v1.card.create({ data: {
+ 			type: "card_json",
+ 			data: JSON.stringify(spec)
+ 		} })).data?.card_id;
+@@ -4536,7 +4577,7 @@ var OutboundSender = class {
+ 	* dedupe rather than both take effect.
+ 	*/
+ 	async updateCardElementContent(cardId, elementId, content, sequence) {
+-		await this.client.cardkit.v1.cardElement.content({
++		checkedMessageResult(await this.client.cardkit.v1.cardElement.content({
+ 			path: {
+ 				card_id: cardId,
+ 				element_id: elementId
+@@ -4546,7 +4587,7 @@ var OutboundSender = class {
+ 				sequence,
+ 				uuid: `c_${cardId}_${sequence}`
+ 			}
+-		});
++		}));
+ 	}
+ 	/**
+ 	* Switch a streaming card to finalized state (streaming_mode: false).
+@@ -4561,14 +4602,14 @@ var OutboundSender = class {
+ 	async finishStreamingCard(cardId, sequence, summary) {
+ 		const config = { streaming_mode: false };
+ 		if (summary !== void 0) config.summary = { content: summary };
+-		await this.client.cardkit.v1.card.settings({
++		checkedMessageResult(await this.client.cardkit.v1.card.settings({
+ 			path: { card_id: cardId },
+ 			data: {
+ 				settings: JSON.stringify({ config }),
+ 				sequence,
+ 				uuid: `s_${cardId}_${sequence}`
+ 			}
+-		});
++		}));
+ 	}
+ 	makeResult(ids) {
+ 		return {
+diff --git a/dist/index.d.cts b/dist/index.d.cts
+index a0b0bca9754323e344a58998c43e12166fc4c63a..12891b42107629021fccf8f36d691efbd059f9fb 100644
+--- a/dist/index.d.cts
++++ b/dist/index.d.cts
+@@ -361,7 +361,7 @@ interface CommentEvent {
+   timestamp: number;
+   raw?: unknown;
+ }
+-type LarkChannelErrorCode = 'format_error' | 'target_revoked' | 'rate_limited' | 'permission_denied' | 'upload_failed' | 'ssrf_blocked' | 'send_timeout' | 'not_connected' /** The operation is unavailable in the current mode (e.g. posting from a followed meeting). */ | 'not_supported' /** No active meeting to follow, or the target meeting is no longer active. */ | 'meeting_not_found' /** {@link MeetingChannelConfig.maxConcurrentSessions} reached. */ | 'too_many_sessions' | 'unknown';
++type LarkChannelErrorCode = 'content_audit_rejected' | 'format_error' | 'target_revoked' | 'rate_limited' | 'permission_denied' | 'upload_failed' | 'ssrf_blocked' | 'send_timeout' | 'not_connected' /** The operation is unavailable in the current mode (e.g. posting from a followed meeting). */ | 'not_supported' /** No active meeting to follow, or the target meeting is no longer active. */ | 'meeting_not_found' /** {@link MeetingChannelConfig.maxConcurrentSessions} reached. */ | 'too_many_sessions' | 'unknown';
+ declare class LarkChannelError extends Error {
+   code: LarkChannelErrorCode;
+   cause?: unknown;
+diff --git a/dist/index.d.mts b/dist/index.d.mts
+index 5b2d1ba5a51a544e24464fcf9d5d2b89154a78f9..66e15f0a171aa6978e7704fc5997b475d3485b93 100644
+--- a/dist/index.d.mts
++++ b/dist/index.d.mts
+@@ -361,7 +361,7 @@ interface CommentEvent {
+   timestamp: number;
+   raw?: unknown;
+ }
+-type LarkChannelErrorCode = 'format_error' | 'target_revoked' | 'rate_limited' | 'permission_denied' | 'upload_failed' | 'ssrf_blocked' | 'send_timeout' | 'not_connected' /** The operation is unavailable in the current mode (e.g. posting from a followed meeting). */ | 'not_supported' /** No active meeting to follow, or the target meeting is no longer active. */ | 'meeting_not_found' /** {@link MeetingChannelConfig.maxConcurrentSessions} reached. */ | 'too_many_sessions' | 'unknown';
++type LarkChannelErrorCode = 'content_audit_rejected' | 'format_error' | 'target_revoked' | 'rate_limited' | 'permission_denied' | 'upload_failed' | 'ssrf_blocked' | 'send_timeout' | 'not_connected' /** The operation is unavailable in the current mode (e.g. posting from a followed meeting). */ | 'not_supported' /** No active meeting to follow, or the target meeting is no longer active. */ | 'meeting_not_found' /** {@link MeetingChannelConfig.maxConcurrentSessions} reached. */ | 'too_many_sessions' | 'unknown';
+ declare class LarkChannelError extends Error {
+   code: LarkChannelErrorCode;
+   cause?: unknown;
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 708ddbcf0c43b79f01b72d39ba88cd507ff9a02b..de26fb7544144a504b0d241831e1ff947090b95f 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -3076,7 +3076,24 @@ function detectMentionAllInContent(content) {
+ * Classify a raw error (typically from axios/fetch or a Feishu API response)
+ * into a LarkChannelError with a stable code.
+ */
++function messageAuditError(err) {
++	if (err?.code === "content_audit_rejected") return err;
++	const data = err?.response?.data ?? err?.data;
++	const code = data?.code ?? err?.code;
++	const message = data?.msg ?? err?.msg ?? err?.message;
++	if (code === 230028 || code === "230028" || typeof message === "string" && /not pass the audit/i.test(message))
++		return new LarkChannelError("content_audit_rejected", "Lark rejected this message during content audit");
++}
++function checkedMessageResult(result) {
++	if (result?.code) {
++		const audit = messageAuditError(result);
++		if (audit) throw audit;
++	}
++	return result;
++}
+ function classifyError(err, context) {
++	const audit = messageAuditError(err);
++	if (audit) return audit;
+ 	if (err instanceof LarkChannelError) return err;
+ 	return new LarkChannelError(inferCode(err), extractMessage(err), {
+ 		cause: err,
+@@ -3876,6 +3893,7 @@ const DEFAULT_THROTTLE_CHARS$1 = 50;
+ * known state is kept and an error footer element is appended.
+ */
+ var CardStreamControllerImpl = class {
++	auditFailure;
+ 	sender;
+ 	to;
+ 	idType;
+@@ -3933,15 +3951,24 @@ var CardStreamControllerImpl = class {
+ 		if (!this._messageId) return;
+ 		const snapshot = this._current;
+ 		await this.queue.enqueue(async () => {
+-			await this.sender.patchCard(this._messageId, snapshot);
++			if (this.auditFailure) return;
++			try {
++				await this.sender.patchCard(this._messageId, snapshot);
++			} catch (e) {
++				this.auditFailure = messageAuditError(e);
++				if (!this.auditFailure) throw e;
++			}
+ 		});
+ 	}
+ 	async completeTerminal() {
+ 		await this.throttle.flushNow();
+ 		await this.queue.drain();
++		if (this.auditFailure) throw this.auditFailure;
+ 	}
+ 	async failTerminal(_err) {
+ 		this.throttle.dispose();
++		await this.queue.drain();
++		if (this.auditFailure) throw this.auditFailure;
+ 		const withFooter = appendErrorFooter(this._current);
+ 		await this.queue.enqueue(async () => {
+ 			try {
+@@ -4047,6 +4074,7 @@ function buildStreamingCard(initialText) {
+ * return; follow-up cards are tracked internally.
+ */
+ var MarkdownStreamControllerImpl = class {
++	auditFailure;
+ 	sender;
+ 	to;
+ 	idType;
+@@ -4120,6 +4148,8 @@ var MarkdownStreamControllerImpl = class {
+ 				await this.pushSnapshot();
+ 			} catch (e) {
+ 				this.streamingFailed = true;
++				this.auditFailure = messageAuditError(e);
++				if (this.auditFailure) return;
+ 				this.sender.logger.warn?.("[stream] update failed", e);
+ 			}
+ 		});
+@@ -4147,7 +4177,10 @@ var MarkdownStreamControllerImpl = class {
+ 		await this.sender.updateCardElementContent(this.cardId, ELEMENT_ID, head, ++this.sequence);
+ 		try {
+ 			await this.sender.finishStreamingCard(this.cardId, ++this.sequence, truncateSummary(head));
+-		} catch {}
++		} catch (e) {
++			const audit = messageAuditError(e);
++			if (audit) throw audit;
++		}
+ 		const cardSpec = buildStreamingCard(tail || "...");
+ 		const newCardId = await this.sender.createCardInstance(cardSpec);
+ 		const newMessageId = await this.sender.sendCardByReference(this.to, this.idType, newCardId, this.opts);
+@@ -4160,6 +4193,10 @@ var MarkdownStreamControllerImpl = class {
+ 		await this.throttle.flushNow();
+ 		await this.queue.drain();
+ 		if (!this.cardId) return;
++		if (this.auditFailure) {
++			try { await this.sender.finishStreamingCard(this.cardId, ++this.sequence); } catch {}
++			throw this.auditFailure;
++		}
+ 		if (!this.content && !this.streamingFailed) {
+ 			await this.queue.enqueue(async () => {
+ 				try {
+@@ -4171,11 +4208,15 @@ var MarkdownStreamControllerImpl = class {
+ 		try {
+ 			await this.sender.finishStreamingCard(this.cardId, ++this.sequence, truncateSummary(this.content || DEFAULT_EMPTY));
+ 		} catch (e) {
++			const audit = messageAuditError(e);
++			if (audit) throw audit;
+ 			this.sender.logger.warn?.("[stream] finishStreamingCard failed", e);
+ 		}
+ 	}
+ 	async failTerminal(_err) {
+ 		this.throttle.dispose();
++		await this.queue.drain();
++		if (this.auditFailure) throw this.auditFailure;
+ 		if (!this.cardId) return;
+ 		this.content = (this.content || "") + ERROR_FOOTER;
+ 		await this.queue.enqueue(async () => {
+@@ -4421,7 +4462,7 @@ var OutboundSender = class {
+ 			content: JSON.stringify(args.content)
+ 		};
+ 		if (args.replyTo) {
+-			const id = (await this.client.im.v1.message.reply({
++			const id = checkedMessageResult(await this.client.im.v1.message.reply({
+ 				path: { message_id: args.replyTo },
+ 				data: {
+ 					content: payload.content,
+@@ -4432,7 +4473,7 @@ var OutboundSender = class {
+ 			if (!id) throw new LarkChannelError("unknown", "message_id missing from reply response");
+ 			return id;
+ 		}
+-		const id = (await this.client.im.v1.message.create({
++		const id = checkedMessageResult(await this.client.im.v1.message.create({
+ 			params: { receive_id_type: args.idType },
+ 			data: payload
+ 		})).data?.message_id;
+@@ -4445,10 +4486,10 @@ var OutboundSender = class {
+ 	* text streaming (use native cardkit streaming below for that).
+ 	*/
+ 	async patchCard(messageId, card) {
+-		await this.client.im.v1.message.patch({
++		checkedMessageResult(await this.client.im.v1.message.patch({
+ 			path: { message_id: messageId },
+ 			data: { content: JSON.stringify(card) }
+-		});
++		}));
+ 	}
+ 	/**
+ 	* Create a card instance via cardkit.v1.card.create. Used to get a
+@@ -4456,7 +4497,7 @@ var OutboundSender = class {
+ 	* native streaming APIs (cardElement.content for typewriter effect).
+ 	*/
+ 	async createCardInstance(spec) {
+-		const cardId = (await this.client.cardkit.v1.card.create({ data: {
++		const cardId = checkedMessageResult(await this.client.cardkit.v1.card.create({ data: {
+ 			type: "card_json",
+ 			data: JSON.stringify(spec)
+ 		} })).data?.card_id;
+@@ -4509,7 +4550,7 @@ var OutboundSender = class {
+ 	* dedupe rather than both take effect.
+ 	*/
+ 	async updateCardElementContent(cardId, elementId, content, sequence) {
+-		await this.client.cardkit.v1.cardElement.content({
++		checkedMessageResult(await this.client.cardkit.v1.cardElement.content({
+ 			path: {
+ 				card_id: cardId,
+ 				element_id: elementId
+@@ -4519,7 +4560,7 @@ var OutboundSender = class {
+ 				sequence,
+ 				uuid: `c_${cardId}_${sequence}`
+ 			}
+-		});
++		}));
+ 	}
+ 	/**
+ 	* Switch a streaming card to finalized state (streaming_mode: false).
+@@ -4534,14 +4575,14 @@ var OutboundSender = class {
+ 	async finishStreamingCard(cardId, sequence, summary) {
+ 		const config = { streaming_mode: false };
+ 		if (summary !== void 0) config.summary = { content: summary };
+-		await this.client.cardkit.v1.card.settings({
++		checkedMessageResult(await this.client.cardkit.v1.card.settings({
+ 			path: { card_id: cardId },
+ 			data: {
+ 				settings: JSON.stringify({ config }),
+ 				sequence,
+ 				uuid: `s_${cardId}_${sequence}`
+ 			}
+-		});
++		}));
+ 	}
+ 	makeResult(ids) {
+ 		return {

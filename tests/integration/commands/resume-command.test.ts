@@ -142,7 +142,7 @@ describe('agent-aware resume commands', () => {
     await expect(h.run(`/resume use ${nonce}`)).resolves.toBe(true);
 
     expect(attempts).toBe(2);
-    expect(lastMarkdown(h.channel)).toBe('命令已处理。');
+    expect(lastMarkdown(h.channel)).toBe('飞书内容审核拦截了这条命令的回复。');
   });
 
   it('shows only the current catalog-backed Codex thread in /resume', async () => {

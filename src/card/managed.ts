@@ -1,4 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
+import { isMessageAuditReject } from '../core/message-audit';
 import { log } from '../core/logger';
 
 interface ManagedEntry {
@@ -40,6 +41,7 @@ export async function sendManagedCard(
   try {
     ({ messageId } = await channel.send(recipientId, { cardId }, sendOpts));
   } catch (err) {
+    if (isMessageAuditReject(err)) throw err;
     log.warn('card', 'managed-send-raw-fallback', {
       err: err instanceof Error ? err.message : String(err),
       replyTo: opts.replyTo,

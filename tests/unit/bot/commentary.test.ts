@@ -29,6 +29,29 @@ describe('independent commentary delivery', () => {
     expect(result[0]).toMatchObject({ delivered: true });
   });
 
+  it('keeps a progress email literal in the original reply thread', async () => {
+    async function* stream(): AsyncIterable<AgentEvent> {
+      yield { type: 'text', delta: 'Send to team+demo@example.org; ask @Alice.', progressId: 'email' };
+    }
+    const request = vi.fn(async (_path: string, _init?: RequestInit) => ({ message_id: 'om_receipt' }));
+    const out = [];
+    for await (const e of forwardCommentary(stream(), {request}, 'run', 'om_origin', true)) out.push(e);
+    const payload = JSON.parse(String(request.mock.calls[0]![1]?.body));
+    expect(JSON.parse(payload.content).zh_cn.content[0]).toEqual([{tag:'md',text:'Send to team+demo@example.org; ask @Alice.'}]);
+    expect(out[0]).toMatchObject({delivered:true});
+  });
+
+  it('never retries or puts an audited commentary chunk into the final backlog', async () => {
+    const request = vi.fn(async () => { throw Object.assign(new Error('policy denied'), {code:230028, retryable:false}); });
+    const report = vi.fn(async () => {});
+    const out = [];
+    for await (const e of forwardCommentary(events(), {request}, 'run', 'om_origin', true, report)) out.push(e);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(out.some(e => e.type === 'text' && e.progressId)).toBe(false);
+    expect(out.some(e => e.type === 'done')).toBe(true);
+  });
+
   it('sends before task end and excludes only receipted progress from stop output', async () => {
     const sent: string[] = [];
     const client = { request: async (_path: string, init?: RequestInit) => {

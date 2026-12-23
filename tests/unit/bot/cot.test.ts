@@ -48,6 +48,31 @@ describe('COT event mapping', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('preserves an authored email in the panel', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({ client, chatId:'oc_chat', originMessageId:'om_origin',
+      runId:'literal', scope:'chat', inputPreview:'run' });
+    await publisher.start();
+    await consumeCotEvents(iterate([{type:'activity',title:'Contact',detail:'ops@example.org',source:'agent'},
+      {type:'done',terminationReason:'normal'}]),publisher,{detail:'brief',showTools:false});
+    expect(client.events.some(e => e.event_type==='TEXT_MESSAGE_CONTENT' &&
+      JSON.parse(e.content).delta.includes('ops@example.org'))).toBe(true);
+  });
+
+  it('stops an audited panel without replaying its text in progress recovery', async () => {
+    const client = new FakeCotClient();
+    const reject = vi.spyOn(client, 'update').mockRejectedValue(Object.assign(new Error('provider policy'),{code:230028}));
+    const onDegraded=vi.fn(), onAuditRejected=vi.fn(async () => {});
+    const publisher = new CotPublisher({ client, chatId:'oc_chat', originMessageId:'om_origin',
+      runId:'blocked', scope:'chat', inputPreview:'run', onDegraded, onAuditRejected });
+    await publisher.start();
+    await consumeCotEvents(iterate([{type:'activity',title:'Contact',detail:'ops@example.org',source:'agent'},
+      {type:'done',terminationReason:'normal'}]),publisher,{detail:'brief',showTools:false});
+    expect(reject).toHaveBeenCalledTimes(1);
+    expect(onAuditRejected).toHaveBeenCalledTimes(1);
+    expect(onDegraded).not.toHaveBeenCalled();
+  });
+
   it('omits individual tool successes, failures and counters when tool details are hidden', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({ client, chatId: 'oc_chat', originMessageId: 'om_origin',

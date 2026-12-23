@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isMessageAuditReject } from '../core/message-audit';
 import { log } from '../core/logger';
 import { markdownPost } from '../card/markdown-post';
 import { isMessageEditLimit, type CotClient } from './cot';
@@ -30,10 +31,17 @@ export class ProgressRecovery {
     private readonly client: Pick<CotClient, 'request'>,
     private readonly originMessageId: string,
     private readonly replyInThread = false,
+    private readonly onAuditRejected?: () => Promise<void>,
   ) {}
 
+  stopForAudit(): void {
+    this.stopRetrying = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
   start(reason: string): void {
-    if (this.active) return;
+    if (this.active || this.stopRetrying) return;
     this.active = true;
     log.warn('progress-recovery', 'starting', { reason });
     this.schedule(0);
@@ -71,7 +79,12 @@ export class ProgressRecovery {
     this.running = this.write(snapshot).then(() => {
       this.failures = 0;
       this.lastSent = snapshot;
-    }).catch((err: unknown) => {
+    }).catch(async (err: unknown) => {
+      if (isMessageAuditReject(err)) {
+        this.stopForAudit();
+        await this.onAuditRejected?.();
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       if (isMessageEditLimit(err)) {
         log.warn('progress-recovery', 'rotate', { reason: 'edit-limit', updates: this.updates, err: message });
@@ -124,6 +137,7 @@ export class ProgressRecovery {
       this.messageId = data.message_id;
       this.updates = 0;
     }
+    if (this.stopRetrying) return;
     await this.client.request(`/open-apis/im/v1/messages/${encodeURIComponent(this.messageId)}`, {
       method: 'PUT',
       body: JSON.stringify({

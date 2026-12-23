@@ -1,0 +1,2 @@
+# Unified diff context lines start with a space even when upstream uses tabs.
+patches/@larksuite__channel@0.6.0.patch whitespace=-space-before-tab,blank-at-eol,blank-at-eof
